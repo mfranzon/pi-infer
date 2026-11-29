@@ -10,8 +10,10 @@ size_t dtypeSize(DType t) {
     case DType::F32: return 4;
     case DType::F16: return 2;
     case DType::BF16: return 2;
+    case DType::Q8:
+    case DType::Q4: break;
     }
-    throw std::runtime_error("unknown dtype");
+    throw std::runtime_error(std::string("no element size for dtype ") + dtypeName(t));
 }
 
 const char *dtypeName(DType t) {
@@ -19,18 +21,22 @@ const char *dtypeName(DType t) {
     case DType::F32: return "f32";
     case DType::F16: return "f16";
     case DType::BF16: return "bf16";
+    case DType::Q8: return "q8";
+    case DType::Q4: return "q4";
     }
     return "?";
 }
 
 bool isValidDType(uint32_t raw) {
-    return raw <= uint32_t(DType::BF16);
+    return raw <= uint32_t(DType::Q4);
 }
 
 DType parseDType(std::string_view name) {
     if (name == "f32") return DType::F32;
     if (name == "f16") return DType::F16;
     if (name == "bf16") return DType::BF16;
+    if (name == "q8") return DType::Q8;
+    if (name == "q4") return DType::Q4;
     throw std::runtime_error("unknown dtype: " + std::string(name));
 }
 
@@ -39,8 +45,8 @@ static float load(const void *src, DType t, size_t i) {
     case DType::F32: return static_cast<const float *>(src)[i];
     case DType::F16: return f16ToF32(static_cast<const uint16_t *>(src)[i]);
     case DType::BF16: return bf16ToF32(static_cast<const uint16_t *>(src)[i]);
+    default: throw std::runtime_error("convertDType: unsupported dtype");
     }
-    return 0.0f;
 }
 
 static void store(void *dst, DType t, size_t i, float v) {
@@ -48,6 +54,7 @@ static void store(void *dst, DType t, size_t i, float v) {
     case DType::F32: static_cast<float *>(dst)[i] = v; break;
     case DType::F16: static_cast<uint16_t *>(dst)[i] = f32ToF16(v); break;
     case DType::BF16: static_cast<uint16_t *>(dst)[i] = f32ToBf16(v); break;
+    default: throw std::runtime_error("convertDType: unsupported dtype");
     }
 }
 

@@ -1,4 +1,5 @@
 #include "model_file.hpp"
+#include "quant.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -97,7 +98,9 @@ ModelFile::ModelFile(const std::string &path) : file_(path) {
         t.nbytes = r.get<uint64_t>();
         if (t.offset % kTensorAlignment != 0 || t.offset > dataSize || t.nbytes > dataSize - t.offset)
             throw std::runtime_error("model file: bad offset of " + t.name);
-        if (t.nbytes != t.numel() * dtypeSize(t.dtype))
+        if (t.shape.size() != 2 && isQuantized(t.dtype))
+            throw std::runtime_error("model file: quantized tensor is not a matrix: " + t.name);
+        if ((isQuantized(t.dtype) && !canQuantize(t.shape[0], t.shape[1])) || t.nbytes != tensorBytes(t.dtype, t.shape))
             throw std::runtime_error("model file: size does not match shape of " + t.name);
         if (!index_.emplace(t.name, tensors_.size()).second)
             throw std::runtime_error("model file: duplicate tensor " + t.name);
@@ -150,9 +153,7 @@ void writeModelFile(const std::string &path, const std::vector<EmbeddedFile> &fi
     std::vector<uint64_t> sizes;
     uint64_t offset = 0;
     for (const TensorPlan &t : tensors) {
-        uint64_t numel = 1;
-        for (uint64_t d : t.shape) numel *= d;
-        const uint64_t nbytes = numel * dtypeSize(t.dtype);
+        const uint64_t nbytes = tensorBytes(t.dtype, t.shape);
         header.put<uint32_t>(uint32_t(t.name.size()));
         header.text(t.name);
         header.put<uint32_t>(uint32_t(t.dtype));

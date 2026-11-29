@@ -1,4 +1,5 @@
 #include "lfm3.hpp"
+#include "quant.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -51,19 +52,38 @@ void parallelFor(size_t n, const std::function<void(size_t, size_t)> &fn) {
     for (std::thread &t : pool) t.join();
 }
 
-// y = W x, W [rows, cols].
+// y = W x, W [rows, cols]. Quantized matrices are dequantized a row group at a time.
 void matvec(const Matrix &w, std::span<const float> x, std::span<float> y) {
     require(x.size() == w.cols && y.size() == w.rows, "matvec shape");
+    const auto dot = [&](const float *row) {
+        double sum = 0;
+        for (size_t c = 0; c < w.cols; c++) sum += double(row[c]) * double(x[c]);
+        return static_cast<float>(sum);
+    };
+    if (isQuantized(w.dtype)) {
+        parallelFor(w.rows / kQuantRows, [&](size_t begin, size_t end) {
+            std::vector<float> rows(kQuantRows * w.cols);
+            for (size_t g = begin; g < end; g++) {
+                dequantizeRowGroup(w.data, w.dtype, w.cols, g, rows.data());
+                for (size_t r = 0; r < kQuantRows; r++) y[g * kQuantRows + r] = dot(rows.data() + r * w.cols);
+            }
+        });
+        return;
+    }
     const size_t rowBytes = w.cols * dtypeSize(w.dtype);
     parallelFor(w.rows, [&](size_t begin, size_t end) {
         std::vector<float> row(w.cols);
         for (size_t r = begin; r < end; r++) {
             convertDType(w.data + r * rowBytes, w.dtype, row.data(), DType::F32, w.cols);
-            double sum = 0;
-            for (size_t c = 0; c < w.cols; c++) sum += double(row[c]) * double(x[c]);
-            y[r] = static_cast<float>(sum);
+            y[r] = dot(row.data());
         }
     });
+}
+
+// Row `row` of W, widened to f32.
+void readRow(const Matrix &w, size_t row, std::span<float> out) {
+    if (isQuantized(w.dtype)) dequantizeRow(w.data, w.dtype, w.cols, row, out.data());
+    else convertDType(w.data + row * w.cols * dtypeSize(w.dtype), w.dtype, out.data(), DType::F32, w.cols);
 }
 
 // HF Lfm3RMSNorm: weight * x / sqrt(mean(x^2) + eps), in f32.
@@ -279,7 +299,7 @@ std::vector<float> Lfm3Reference::forward(int32_t token, bool computeLogits) {
     const size_t d = c.hiddenSize;
 
     std::vector<float> x(d), h(d), out(d), gate(c.intermediateSize), up(c.intermediateSize);
-    convertDType(embed_.data + size_t(token) * d * dtypeSize(embed_.dtype), embed_.dtype, x.data(), DType::F32, d);
+    readRow(embed_, size_t(token), x);
 
     for (int i = 0; i < c.numLayers; i++) {
         Layer &l = layers_[i];

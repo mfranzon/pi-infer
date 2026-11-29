@@ -23,7 +23,20 @@ promise: when its version changes, convert again.
 
 ```sh
 ./build/pim-convert path/to/LFM3-1.7B models/lfm3-1.7b-bf16.pim            # --dtype bf16 (default) | f16 | f32
+./build/pim-convert path/to/LFM3-1.7B models/lfm3-1.7b-q4.pim --dtype q4   # the engine's format
 ./build/pim-inspect models/lfm3-1.7b-bf16.pim --list --verify path/to/LFM3-1.7B
+```
+
+Quantized matrices (`q8`, `q4`, `src/quant.hpp`): blocks of 32 weights with an f16 scale, four rows interleaved
+so one `sdot` lane computes four rows at once. `--head` gives the token embedding (the tied head) its own dtype.
+`--verify` checks quantized tensors by their dequantization error.
+
+To measure what a format costs in quality (`pim-quality`, the f32 reference forward pass run on each file in
+lockstep: KL divergence, top-1 agreement, perplexity):
+
+```sh
+./build/pim-quality models/lfm3-1.7b-bf16.pim models/lfm3-1.7b-q4.pim \
+    --text tests/data/bench-prompt.txt --chat tests/data/bench-prompt.txt --generate 256
 ```
 
 ## Tokenizer

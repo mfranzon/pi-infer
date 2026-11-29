@@ -11,12 +11,15 @@ enum class DType : uint32_t {
     F32 = 0,
     F16 = 1,
     BF16 = 2,
+    // Matrices only, in blocks with scales and rows packed for sdot: layout in quant.hpp.
+    Q8 = 3,
+    Q4 = 4,
 };
 
-size_t dtypeSize(DType t);
+size_t dtypeSize(DType t); // bytes per element; throws for Q8 and Q4, which have no per-element size
 const char *dtypeName(DType t);
 bool isValidDType(uint32_t raw);
-DType parseDType(std::string_view name); // "f32", "f16", "bf16"
+DType parseDType(std::string_view name); // "f32", "f16", "bf16", "q8", "q4"
 
 inline float bf16ToF32(uint16_t h) {
     const uint32_t u = uint32_t(h) << 16;
@@ -48,6 +51,7 @@ inline uint16_t f32ToF16(float f) {
     return h;
 }
 
+// Elementwise conversion between F32, F16 and BF16.
 void convertDType(const void *src, DType srcType, void *dst, DType dstType, size_t count);
 
 } // namespace pi

@@ -1,12 +1,15 @@
-// pim-convert <hf-model-folder> <out.pim> [--dtype bf16|f16|f32]
+// pim-convert <hf-model-folder> <out.pim> [--dtype bf16|f16|f32|q8|q4] [--head <dtype>] [--q4-scale maxabs|bestfit]
 //
 // Copies a Hugging Face model (safetensors and its text files) into one .pim file. Matrices take
-// --dtype (default bf16, lossless for bf16 checkpoints); vectors and other small tensors are always f32.
+// --dtype (default bf16, lossless for bf16 checkpoints); the token embedding (the tied head) takes --head,
+// default the same; vectors and other small tensors are always f32. q8 and q4 are the packed block
+// formats of src/quant.hpp; --q4-scale picks how q4 scales are chosen (default bestfit, maxabs is q4_0).
 // config.json and tokenizer.json are required; the tokenizer is loaded once to reject one this engine
 // would tokenize differently from HF.
 
 #include "json.hpp"
 #include "model_file.hpp"
+#include "quant.hpp"
 #include "safetensors.hpp"
 #include "strings.hpp"
 #include "tokenizer.hpp"
@@ -14,6 +17,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <optional>
 #include <string>
 
 using namespace pi;
@@ -24,23 +28,48 @@ static constexpr uint64_t kSmallTensor = 65536;
 static constexpr const char *kEmbeddedFiles[] = {"config.json", "tokenizer.json", "tokenizer_config.json",
     "special_tokens_map.json", "generation_config.json", "chat_template.jinja"};
 
-static DType targetDType(const SourceTensor &t, DType matrixType) {
-    return t.shape.size() >= 2 && t.numel() >= kSmallTensor ? matrixType : DType::F32;
+static constexpr const char *kEmbedding = "model.embed_tokens.weight";
+
+static DType targetDType(const SourceTensor &t, DType matrixType, DType headType) {
+    if (t.shape.size() < 2 || t.numel() < kSmallTensor) return DType::F32;
+    const DType type = t.name == kEmbedding ? headType : matrixType;
+    if (isQuantized(type) && (t.shape.size() != 2 || !canQuantize(t.shape[0], t.shape[1])))
+        throw std::runtime_error("cannot quantize " + t.name);
+    return type;
+}
+
+static void fillTensor(const SourceTensor &t, DType dtype, Q4Scale q4Scale, uint8_t *dst) {
+    if (!isQuantized(dtype)) {
+        convertDType(t.data, t.dtype, dst, dtype, t.numel());
+        return;
+    }
+    std::vector<float> f32(t.numel());
+    convertDType(t.data, t.dtype, f32.data(), DType::F32, t.numel());
+    quantizeMatrix(f32.data(), t.shape[0], t.shape[1], dtype, dst, q4Scale);
 }
 
 int main(int argc, char **argv) {
     std::string folder, outPath;
     DType matrixType = DType::BF16;
+    std::optional<DType> headType;
+    Q4Scale q4Scale = Q4Scale::BestFit;
     try {
         for (int i = 1; i < argc; i++) {
             const std::string arg = argv[i];
             if (arg == "--dtype" && i + 1 < argc) matrixType = parseDType(argv[++i]);
+            else if (arg == "--head" && i + 1 < argc) headType = parseDType(argv[++i]);
+            else if (arg == "--q4-scale" && i + 1 < argc) {
+                const std::string v = argv[++i];
+                if (v != "maxabs" && v != "bestfit") throw std::runtime_error("--q4-scale: maxabs or bestfit");
+                q4Scale = v == "maxabs" ? Q4Scale::MaxAbs : Q4Scale::BestFit;
+            }
             else if (folder.empty()) folder = arg;
             else if (outPath.empty()) outPath = arg;
             else throw std::runtime_error("unexpected argument: " + arg);
         }
         if (folder.empty() || outPath.empty()) {
-            std::fprintf(stderr, "usage: pim-convert <hf-model-folder> <out.pim> [--dtype bf16|f16|f32]\n");
+            std::fprintf(stderr, "usage: pim-convert <hf-model-folder> <out.pim> [--dtype bf16|f16|f32|q8|q4] [--head <dtype>]\n"
+                                 "                   [--q4-scale maxabs|bestfit]\n");
             return 2;
         }
 
@@ -61,11 +90,11 @@ int main(int argc, char **argv) {
         std::vector<TensorPlan> plans;
         uint64_t totalBytes = 0;
         for (const SourceTensor *t : order) {
-            const DType dtype = targetDType(*t, matrixType);
-            plans.push_back(TensorPlan{t->name, dtype, t->shape, [t, dtype](uint8_t *dst) {
-                convertDType(t->data, t->dtype, dst, dtype, t->numel());
+            const DType dtype = targetDType(*t, matrixType, headType.value_or(matrixType));
+            plans.push_back(TensorPlan{t->name, dtype, t->shape, [t, dtype, q4Scale](uint8_t *dst) {
+                fillTensor(*t, dtype, q4Scale, dst);
             }});
-            totalBytes += t->numel() * dtypeSize(dtype);
+            totalBytes += tensorBytes(dtype, t->shape);
         }
 
         const json::Value *modelType = config.find("model_type");

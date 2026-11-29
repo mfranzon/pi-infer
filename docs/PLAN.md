@@ -65,12 +65,26 @@ Every step ends with the model-level check against the reference, on a Pi.
 **5.0 Measure the roofline.** ✅ `pim-bench`: read bandwidth with 1–4 threads over buffers larger than the
 2 MB L3, `sdot` throughput per core, thread wake-up latency. Results and targets above.
 
-**5.1 Quantized weights in `.pim`.** `pim-convert --quant q4|q8`: blocks of 32 with an f16 scale, rows repacked
-for `sdot` (several rows interleaved so one load feeds several dot products). Matrices only; norms, conv
-kernels and the small gate projection stay f32. Decide the embedding / tied head separately: it is 15% of the
-weights and is read whole every token.
-Quality gate (`pim-reference`-style tool): KL divergence and top-1 agreement vs the f32 reference on the
-fixture prompts, plus perplexity on a fixed text. Compare q4 against dllama's q40 at the same positions.
+**5.1 Quantized weights in `.pim`.** ✅ `pim-convert --dtype q4|q8 [--head <dtype>]`: blocks of 32 with an
+f16 scale, four rows interleaved per 16-byte load (`src/quant.hpp`). Matrices only; norms, conv kernels and the
+small gate projection stay f32. q4 scales are fitted per block (least squared error over a few candidates
+around q4_0's max-abs scale); `--q4-scale maxabs` gives q4_0's scales, which are dllama's q40 weights.
+Quality (`pim-quality`, weights only: the reference forward pass on dequantized weights, against bf16;
+`tests/data/bench-prompt.txt` as raw text, and as a chat whose 256-token answer comes from the reference):
+
+| Format | GB | text KL | text top-1 | text ppl | chat KL | chat top-1 |
+|---|---|---|---|---|---|---|
+| bf16 | 3.46 | 0 | 100% | 13.33 | 0 | 100% |
+| q8 | 1.84 | 0.0004 | 98.0% | 13.30 | 0.0008 | 99.2% |
+| q4, q8 head | 1.11 | 0.112 | 87.7% | 14.74 | 0.198 | 82.6% |
+| **q4** | 0.98 | 0.125 | 86.2% | 14.81 | 0.206 | 81.7% |
+| q4, q4_0 scales (= q40) | 0.98 | 0.127 | 86.2% | 14.54 | 0.216 | 81.5% |
+
+- q8 is practically lossless; q4 is not: ~0.2 nats of KL and 1 token in 5 differs from bf16 on the chat.
+- Fitted scales beat q4_0's by ~4% in KL at no runtime cost, so q4 is at least as good as dllama's q40
+  weights (dllama also quantizes activations to q8; ours will too, measured in 5.3).
+- A q8 head buys ~5% of KL for 0.13 GB more per token (+9 ms, ~12%): **the head stays q4.**
+- Making q4 better at the same bytes is open (see below), not needed to beat dllama.
 
 **5.2 Thread pool.** Four persistent workers pinned to the cores, a spin-then-sleep barrier, static row
 partitioning. Wake-up cost matters: a token is ~170 matrix products.
@@ -115,5 +129,7 @@ Constraint: pi1 browns out under load on its shared charger; plan for 3 nodes un
 
 - Why does bandwidth drop with threads (DRAM bank/page conflicts between streams)? Worth trying: fewer
   decode threads, or threads walking the same region in interleaved small chunks.
-- q4 vs q40 quality: does block size or an int8 head make a measurable difference on this model?
+- q4 loses ~0.2 nats of KL on a chat. Same-bytes ways to cut it: scales weighted by activation statistics
+  (llama.cpp's imatrix idea), or q8 for the few most sensitive matrices (measure per-tensor sensitivity first).
+  An offset per block (q4_1) costs 11% more bytes, so 11% of decode speed.
 - Chat template: a small Jinja subset, or LFM3's format written by hand and verified against HF?
