@@ -11,7 +11,7 @@ Written 2026-11-29, after milestone 4. Numbers marked *estimate* are arithmetic 
 | 3. Tokenizer | ✅ | 3069 texts identical to HF `tokenizers`; 16 MB/s on a Pi |
 | 4. f32 reference | ✅ | logits within 3e-4 of HF transformers f32, greedy identical, on Mac and Pi |
 
-The reference runs at ~0.8 tok/s on one Pi. It stays as the yardstick every fast kernel is checked against.
+The reference runs at ~1 tok/s on one Pi. It stays as the yardstick every fast kernel is checked against.
 
 ## What to beat
 
@@ -86,8 +86,11 @@ Quality (`pim-quality`, weights only: the reference forward pass on dequantized 
 - A q8 head buys ~5% of KL for 0.13 GB more per token (+9 ms, ~12%): **the head stays q4.**
 - Making q4 better at the same bytes is open (see below), not needed to beat dllama.
 
-**5.2 Thread pool.** Four persistent workers pinned to the cores, a spin-then-sleep barrier, static row
-partitioning. Wake-up cost matters: a token is ~170 matrix products.
+**5.2 Thread pool.** ✅ `src/thread_pool.hpp`: persistent workers pinned to cores 1..n-1 (the caller is thread
+0), `run(fn)` / `parallelFor(n, align, fn)` with static contiguous ranges. Workers spin for 1 ms after a step
+and then sleep on `std::atomic::wait` (a futex), so the steps of a token find them awake. On pi4, an empty
+step with 4 threads takes 0.33 µs with the workers spinning and 4.4 µs to wake them (`pim-bench`): ~0.06 ms
+per token. The f32 reference uses it too: still within 3e-4 of HF on pi4, now 1.07 tok/s (was ~0.8). No TSan on either machine (see the tests' stress loops instead).
 
 **5.3 Decode kernels.** Activations quantized to int8 once per product; `sdot` q4×q8 and q8×q8 matvec; fused
 products that share an input (w1+w3; q+k+v+gate; in_proj). Target: within ~10% of the 5.0 bandwidth floor.

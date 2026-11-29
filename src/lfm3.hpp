@@ -51,7 +51,7 @@ struct Matrix {
 // The plain f32 forward pass, one token at a time: the reference the fast kernels are checked against.
 // Weights are used from the mapped file in their stored dtype, widened to f32 (exact for bf16 and f16;
 // q8 and q4 matrices are dequantized, so a quantized model measures the weight format alone); dot
-// products accumulate in double. Matrix rows are split across hardware threads.
+// products accumulate in double. Matrix rows are split across ThreadPool::shared().
 class Lfm3Reference {
 public:
     explicit Lfm3Reference(const ModelFile &model, int maxPositions = 4096);

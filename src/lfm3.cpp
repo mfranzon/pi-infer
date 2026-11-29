@@ -1,11 +1,11 @@
 #include "lfm3.hpp"
 #include "quant.hpp"
+#include "thread_pool.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
 #include <string>
-#include <thread>
 
 namespace pi {
 
@@ -38,19 +38,8 @@ Lfm3Config::Rope ropeFor(const json::Value &config, const char *layerType, int h
     return rope;
 }
 
-// Runs fn(begin, end) over [0, n) split across the hardware threads.
-void parallelFor(size_t n, const std::function<void(size_t, size_t)> &fn) {
-    static const size_t threads = std::max(1u, std::thread::hardware_concurrency());
-    const size_t chunks = std::min(threads, n);
-    if (chunks <= 1) {
-        fn(0, n);
-        return;
-    }
-    std::vector<std::thread> pool;
-    for (size_t c = 1; c < chunks; c++) pool.emplace_back(fn, n * c / chunks, n * (c + 1) / chunks);
-    fn(0, n / chunks);
-    for (std::thread &t : pool) t.join();
-}
+// Runs fn(begin, end) over [0, n) split across the shared pool's threads.
+template <typename F> void parallelFor(size_t n, F &&fn) { ThreadPool::shared().parallelFor(n, 1, fn); }
 
 // y = W x, W [rows, cols]. Quantized matrices are dequantized a row group at a time.
 void matvec(const Matrix &w, std::span<const float> x, std::span<float> y) {

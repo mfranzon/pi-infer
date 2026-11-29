@@ -4,23 +4,22 @@
 //   - streaming read bandwidth over a buffer much larger than the caches, 1..N threads, for three kernels:
 //     a plain read, an int8 dot product (q8 matvec inner loop) and a nibble-unpack + dot product (q4);
 //   - sdot throughput per core with the data in registers (the prefill compute ceiling);
-//   - the round trip of waking N persistent workers and waiting for them: spinning and sleeping.
+//   - the round trip of an empty ThreadPool step, with the workers spinning and asleep.
 // With --model it turns the bandwidth into a per-token floor for each weight format: every matrix,
 // tied head included, is read once per decoded token.
 
 #include "model_file.hpp"
+#include "thread_pool.hpp"
 
 #include <arm_neon.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
-#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -159,75 +158,20 @@ static double sdotGmacs(int threads) {
     return double(iters) * 8 * 16 * threads / s / 1e9;
 }
 
-// Round trip of an empty parallel step: the caller publishes a new generation, the other threads see it
-// and report done, the caller waits for all of them. The caller is one of the `threads` (it works too).
-static double spinRoundTripUs(int threads, int steps) {
-    std::atomic<uint32_t> generation{0};
-    std::atomic<int> done{0};
-    std::atomic<bool> stop{false};
-    std::vector<std::thread> pool;
-    for (int t = 1; t < threads; t++)
-        pool.emplace_back([&, t] {
-            pinToCore(t);
-            uint32_t seen = 0;
-            for (;;) {
-                uint32_t g;
-                while ((g = generation.load(std::memory_order_acquire)) == seen && !stop.load(std::memory_order_relaxed)) {}
-                if (stop.load()) return;
-                seen = g;
-                done.fetch_add(1, std::memory_order_acq_rel);
-            }
-        });
-    pinToCore(0);
-    const auto start = Clock::now();
+// Round trip of an empty ThreadPool::run: wake the workers, wait for them. `gap` of idle time before
+// each step lets workers with a short spin time fall asleep; only the run() calls are timed.
+static double poolRoundTripUs(int threads, std::chrono::microseconds spin, std::chrono::microseconds gap, int steps) {
+    ThreadPool pool(threads, spin);
+    pool.run([](int, int) {}); // start-up
+    double total = 0;
     for (int i = 0; i < steps; i++) {
-        done.store(0, std::memory_order_relaxed);
-        generation.fetch_add(1, std::memory_order_acq_rel);
-        while (done.load(std::memory_order_acquire) < threads - 1) {}
+        const auto idle = Clock::now() + gap;
+        while (Clock::now() < idle) {}
+        const auto start = Clock::now();
+        pool.run([](int, int) {});
+        total += seconds(start);
     }
-    const double s = seconds(start);
-    stop = true;
-    for (std::thread &t : pool) t.join();
-    return s / steps * 1e6;
-}
-
-// The same with the workers asleep on a condition variable between steps.
-static double sleepRoundTripUs(int threads, int steps) {
-    std::mutex m;
-    std::condition_variable wake, finished;
-    uint32_t generation = 0;
-    int done = 0;
-    bool stop = false;
-    std::vector<std::thread> pool;
-    for (int t = 1; t < threads; t++)
-        pool.emplace_back([&, t] {
-            pinToCore(t);
-            uint32_t seen = 0;
-            std::unique_lock lock(m);
-            for (;;) {
-                wake.wait(lock, [&] { return generation != seen || stop; });
-                if (stop) return;
-                seen = generation;
-                if (++done == threads - 1) finished.notify_one();
-            }
-        });
-    pinToCore(0);
-    const auto start = Clock::now();
-    for (int i = 0; i < steps; i++) {
-        std::unique_lock lock(m);
-        done = 0;
-        generation++;
-        wake.notify_all();
-        finished.wait(lock, [&] { return done == threads - 1; });
-    }
-    const double s = seconds(start);
-    {
-        std::lock_guard lock(m);
-        stop = true;
-    }
-    wake.notify_all();
-    for (std::thread &t : pool) t.join();
-    return s / steps * 1e6;
+    return total / steps * 1e6;
 }
 
 int main(int argc, char **argv) {
@@ -273,9 +217,11 @@ int main(int argc, char **argv) {
     std::printf("\nsdot throughput, operands in registers\n");
     for (int t = 1; t <= maxThreads; t++) std::printf("  %d thread%s: %6.1f GMAC/s\n", t, t > 1 ? "s" : " ", sdotGmacs(t));
 
-    std::printf("\nwake all threads and wait for them, empty work, us per step\n");
+    std::printf("\nThreadPool::run with empty work, us per step\n");
     for (int t = 2; t <= maxThreads; t++)
-        std::printf("  %d threads: spinning %.2f, sleeping %.1f\n", t, spinRoundTripUs(t, 200000), sleepRoundTripUs(t, 20000));
+        std::printf("  %d threads: workers spinning %.2f, asleep %.1f\n", t,
+            poolRoundTripUs(t, std::chrono::seconds(1), std::chrono::microseconds(0), 200000),
+            poolRoundTripUs(t, std::chrono::microseconds(0), std::chrono::microseconds(200), 5000));
 
     if (!modelPath.empty()) {
         const ModelFile model(modelPath);
