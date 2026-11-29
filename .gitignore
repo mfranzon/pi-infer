@@ -1,0 +1,4 @@
+/build/
+/models/
+*.pim
+*.pim.tmp

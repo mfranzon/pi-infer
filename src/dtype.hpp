@@ -1,0 +1,53 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <string_view>
+
+namespace pi {
+
+enum class DType : uint32_t {
+    F32 = 0,
+    F16 = 1,
+    BF16 = 2,
+};
+
+size_t dtypeSize(DType t);
+const char *dtypeName(DType t);
+bool isValidDType(uint32_t raw);
+DType parseDType(std::string_view name); // "f32", "f16", "bf16"
+
+inline float bf16ToF32(uint16_t h) {
+    const uint32_t u = uint32_t(h) << 16;
+    float f;
+    std::memcpy(&f, &u, sizeof f);
+    return f;
+}
+
+// Round to nearest even; NaN stays NaN.
+inline uint16_t f32ToBf16(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, sizeof u);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return uint16_t((u >> 16) | 0x40u);
+    u += 0x7FFFu + ((u >> 16) & 1u);
+    return uint16_t(u >> 16);
+}
+
+// The Pi 5 and the Mac are both AArch64, which has native half floats.
+inline float f16ToF32(uint16_t h) {
+    __fp16 v;
+    std::memcpy(&v, &h, sizeof v);
+    return float(v);
+}
+
+inline uint16_t f32ToF16(float f) {
+    const __fp16 v = __fp16(f);
+    uint16_t h;
+    std::memcpy(&h, &v, sizeof h);
+    return h;
+}
+
+void convertDType(const void *src, DType srcType, void *dst, DType dstType, size_t count);
+
+} // namespace pi
