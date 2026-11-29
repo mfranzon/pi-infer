@@ -41,12 +41,26 @@ uv run --with tokenizers python -I tools/gen-unicode-tables.py path/to/tokenizer
 uv run --with tokenizers python -I tools/gen-tokenizer-fixtures.py path/to/LFM3-1.7B > tests/data/lfm3-tokenizer.json
 ```
 
+## Reference forward pass
+
+`src/lfm3.hpp`: LFM3 in plain f32, one token at a time, weights widened from the `.pim` (bf16 → f32 is exact),
+double accumulation. It is the yardstick for the fast kernels, not the engine: ~6 tokens/s on an M-series Mac.
+
+```sh
+./build/pim-reference models/lfm3-1.7b-bf16.pim $'<|startoftext|><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n'
+make check-reference        # 3 prompts (one past the 256 sliding window) against HF transformers f32
+
+# Regenerating needs ~8 GB of RAM (the dev machine, not a Pi):
+uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-reference.py path/to/LFM3-1.7B \
+    > tests/data/lfm3-reference.json
+```
+
 ## Milestones
 
 1. ✅ Skeleton: Makefile, test runner
 2. ✅ Model file: safetensors → `.pim` converter, mmap loader, byte-exact verify
 3. ✅ Tokenizer: BPE from `tokenizer.json`, encode/decode identical to HF
-4. Reference forward pass in f32, logits checked against pi-engine and HF transformers
+4. ✅ Reference forward pass in f32, logits checked against pi-engine and HF transformers
 5. Fast kernels: quantized weights, NEON `sdot`, thread pool; tokens/s on one Pi vs dllama
 6. Sampling, CLI chat, HTTP API
 7. Multiple Pis, designed from measurements of the 1 GbE links

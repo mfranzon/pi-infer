@@ -37,7 +37,12 @@ build/tests: $(TEST_OBJ) $(LIB_OBJ)
 clean:
 	rm -rf build
 
-.PHONY: all test check-tokenizer clean
+# Checks the f32 reference forward pass against HF transformers (tests/data, from tools/gen-lfm3-reference.py).
+MODEL ?= models/lfm3-1.7b-bf16.pim
+check-reference: build/pim-reference
+	./build/pim-reference $(MODEL) --check tests/data/lfm3-reference.json
+
+.PHONY: all test check-tokenizer check-reference clean
 .SECONDARY:
 
 -include $(shell find build -name '*.d' 2>/dev/null)

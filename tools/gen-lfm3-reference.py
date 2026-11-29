@@ -1,0 +1,84 @@
+# (modeling_lfm3.py needs transformers newer than the 5.12.1 in config.json.)
+# Writes tests/data/lfm3-reference.json: what Hugging Face transformers computes in float32 for a few
+# prompts, for `pim-reference --check` to compare against. Needs ~8 GB of RAM, so it runs on the dev
+# machine; the check itself runs anywhere, the Pi included.
+#
+#   uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-reference.py <hf-model-folder> \
+#       > tests/data/lfm3-reference.json
+#
+# Per prompt: the input ids (from HF's tokenizer), and at some positions the logits of the HF top-k
+# tokens plus a fixed set of other tokens, and the log-sum-exp over the whole vocabulary. For the first
+# prompt also a greedy continuation, and each layer's output at the last position (first values and
+# RMS) to find where a mismatch starts.
+
+import json
+import sys
+
+import torch
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+folder = sys.argv[1]
+torch.manual_seed(0)
+tok = AutoTokenizer.from_pretrained(folder, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(
+    folder, dtype=torch.float32, trust_remote_code=True, attn_implementation="eager"
+)
+model.eval()
+
+LONG = (
+    "The Raspberry Pi 5 is a single-board computer built around a Broadcom BCM2712, a quad-core Arm "
+    "Cortex-A76 processor running at 2.4 GHz. Compared with its predecessor it roughly doubles or triples "
+    "the CPU performance, adds a PCI Express 2.0 lane for fast storage, and brings a dedicated real-time "
+    "clock, a power button and a new southbridge chip, the RP1, which handles most of the input and output. "
+) * 4 + "In one sentence, what changed most between the two boards?"
+
+PROMPTS = [
+    tok.apply_chat_template([{"role": "user", "content": "What is the capital of Italy?"}], tokenize=False,
+                            add_generation_prompt=True),
+    "def fibonacci(n):\n    if n < 2:\n        return n\n    return",
+    LONG,
+]
+TOP_K = 16
+FIXED_IDS = [0, 1, 2, 10, 100, 1000, 5000, 20000, 50000, 90000, 124000, 124899, 124900, 125032, 126000, 127999]
+GREEDY_TOKENS = 12
+
+
+def logits_entry(logits, pos):
+    row = logits[pos]
+    top = torch.topk(row, TOP_K)
+    ids = top.indices.tolist() + [i for i in FIXED_IDS if i not in top.indices.tolist()]
+    return {
+        "pos": pos,
+        "ids": ids,
+        "logits": [row[i].item() for i in ids],
+        "logsumexp": torch.logsumexp(row.double(), 0).item(),
+    }
+
+
+layer_outputs = []
+hooks = [
+    layer.register_forward_hook(lambda module, args, output: layer_outputs.append(output[0, -1].clone()))
+    for layer in model.model.layers
+]
+
+cases = []
+with torch.no_grad():
+    for p, text in enumerate(PROMPTS):
+        ids = tok(text, add_special_tokens=False)["input_ids"]
+        layer_outputs.clear()
+        logits = model(torch.tensor([ids])).logits[0]
+        n = len(ids)
+        positions = list(range(n)) if n <= 32 else sorted({0, 1, 2, 3, 100, 200, 254, 255, 256, 257, 300, n - 1} & set(range(n)))
+        case = {"text": text, "ids": ids, "positions": [logits_entry(logits, i) for i in positions]}
+        if p == 0:
+            case["layers"] = [{"first": h[:8].tolist(), "rms": h.pow(2).mean().sqrt().item()} for h in layer_outputs]
+            out = model.generate(torch.tensor([ids]), max_new_tokens=GREEDY_TOKENS, do_sample=False,
+                                 repetition_penalty=1.0)
+            case["greedy"] = out[0, n:].tolist()
+        cases.append(case)
+        print(f"prompt {p}: {n} tokens", file=sys.stderr)
+
+for h in hooks:
+    h.remove()
+json.dump({"model": "LiquidAI/LFM3-1.7B", "dtype": "float32", "cases": cases}, sys.stdout)
+sys.stdout.write("\n")

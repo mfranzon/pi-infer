@@ -19,7 +19,7 @@ static double secondsSince(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
 }
 
-static std::string quoted(std::string_view bytes) {
+static std::string escaped(std::string_view bytes) {
     std::string s = "\"";
     for (unsigned char c : bytes) {
         if (c == '\n') s += "\\n";
@@ -49,7 +49,7 @@ static int check(const Tokenizer &tok, const std::string &path) {
     for (size_t c = 0; c < cases.size(); c++) {
         const std::string &text = cases[c]["text"].asString();
         const auto report = [&](const char *what, const std::string &detail) {
-            if (failures++ < 10) std::printf("FAIL case %zu %s %s\n  %s\n", c, what, quoted(text).c_str(), detail.c_str());
+            if (failures++ < 10) std::printf("FAIL case %zu %s %s\n  %s\n", c, what, escaped(text).c_str(), detail.c_str());
         };
 
         if (const json::Value *pieces = cases[c].find("pieces")) {
@@ -69,7 +69,7 @@ static int check(const Tokenizer &tok, const std::string &path) {
         if (got != expected) report("ids", idsText(got) + "\n  HF: " + idsText(expected));
 
         const std::string &decoded = cases[c]["decoded"].asString();
-        if (tok.decode(expected) != decoded) report("decode", quoted(tok.decode(expected)) + "\n  HF: " + quoted(decoded));
+        if (tok.decode(expected) != decoded) report("decode", escaped(tok.decode(expected)) + "\n  HF: " + escaped(decoded));
     }
     std::printf("%zu cases, %zu failures; encoded %zu bytes into %zu tokens at %.1f MB/s\n", cases.size(), failures, bytes,
         tokens, double(bytes) / encodeSeconds / 1e6);
@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
         if (argc == 4) return check(tok, argv[3]);
 
         const std::vector<int32_t> ids = tok.encode(argv[2]);
-        for (int32_t id : ids) std::printf("%7d  %s\n", id, quoted(tok.tokenBytes(id)).c_str());
+        for (int32_t id : ids) std::printf("%7d  %s\n", id, escaped(tok.tokenBytes(id)).c_str());
         std::printf("%zu tokens\n", ids.size());
         return 0;
     } catch (const std::exception &e) {
