@@ -24,11 +24,26 @@ A `.pim` file is one mmap-able file: the model's HF `config.json` verbatim, a te
 ./build/pim-inspect models/lfm3-1.7b-bf16.pim --list --verify path/to/LFM3-1.7B
 ```
 
+## Tokenizer
+
+Byte-level BPE read from the HF `tokenizer.json`, same ids as HF `tokenizers` (`src/tokenizer.hpp`). The split
+regex is matched by hand, not by a regex engine; its Unicode classes (`src/unicode_tables.cpp`) are read out of
+HF `tokenizers` itself, so they follow its Unicode version.
+
+```sh
+./build/pim-tokenize path/to/LFM3-1.7B/tokenizer.json "Hello, world"
+make check-tokenizer        # ~3000 texts against HF output; TOKENIZER_JSON=... to point elsewhere
+
+# Regenerating (needs uv):
+uv run --with tokenizers python -I tools/gen-unicode-tables.py path/to/tokenizer.json > src/unicode_tables.cpp
+uv run --with tokenizers python -I tools/gen-tokenizer-fixtures.py path/to/LFM3-1.7B > tests/data/lfm3-tokenizer.json
+```
+
 ## Milestones
 
 1. ✅ Skeleton: Makefile, test runner
 2. ✅ Model file: safetensors → `.pim` converter, mmap loader, byte-exact verify
-3. Tokenizer: BPE from `tokenizer.json`, encode/decode identical to HF
+3. ✅ Tokenizer: BPE from `tokenizer.json`, encode/decode identical to HF
 4. Reference forward pass in f32, logits checked against pi-engine and HF transformers
 5. Fast kernels: quantized weights, NEON `sdot`, thread pool; tokens/s on one Pi vs dllama
 6. Sampling, CLI chat, HTTP API
