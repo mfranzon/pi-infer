@@ -55,6 +55,14 @@ uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-refer
     > tests/data/lfm3-reference.json
 ```
 
+## Machine limits
+
+```sh
+./build/pim-bench --model models/lfm3-1.7b-bf16.pim     # bandwidth, sdot throughput, thread wake-up; per-token floors
+```
+
+Pi 5 results and what they imply: [docs/PLAN.md](docs/PLAN.md#measured-limits-step-50-pim-bench-on-pi4).
+
 ## Milestones
 
 Next steps and what they are measured against: [docs/PLAN.md](docs/PLAN.md).

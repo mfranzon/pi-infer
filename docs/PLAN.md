@@ -22,18 +22,48 @@ pi-engine (distributed-llama fork), LFM3-1.7B q40, `pi/bench.sh` (~340-token pro
 | 1 | 11.0 | 9.6 |
 | 2 | 20.7 | 16.6 |
 
-*Estimate:* q40 is ~4.5 bits per weight, so ~1 GB of weights is read per decoded token. At 9.6 tok/s that is
-~9.5 GB/s, likely close to what a Pi 5's LPDDR4X delivers. If so, **decode is memory-bound and only fewer bytes
-per token make it faster**, while **prefill is far from the compute limit** (4 × A76 at 2.4 GHz with `sdot` is
-in the hundreds of GMAC/s; a token is ~1.7 GMAC). Step 5.0 checks this before anything is optimised.
+q40 is ~4.5 bits per weight, so ~1 GB of weights is read per decoded token; at 9.6 tok/s dllama streams
+~9.3 GB/s. Step 5.0 measured what the Pi can do.
+
+## Measured limits (step 5.0, `pim-bench` on pi4)
+
+Pi 5, 4 × Cortex-A76 at 2.4 GHz, 16 KB pages, `asimddp` (sdot) but no i8mm; 512 MB buffer, best of 5 passes.
+
+| Threads | read GB/s | q8 dot GB/s | q4 dot GB/s | sdot GMAC/s |
+|---|---|---|---|---|
+| 1 | 14.0 | 14.0 | 10.0 | 77 |
+| 2 | 13.2 | 13.5 | 13.4 | 153 |
+| 3 | 12.7 | 12.7 | 12.8 | 230 |
+| 4 | 12.1 | 11.9 | 12.0 | 264 |
+
+- **One core saturates the memory.** More threads *lower* bandwidth slightly (14.0 → 12.1 GB/s), whether
+  each thread streams one big slice or every 2–16 MB matrix is split four ways. Decode threads exist to
+  hide compute, not to add bandwidth: q4 needs 2 threads (one core unpacking nibbles tops out at 10 GB/s).
+- sdot runs at the A76's peak, 32 MACs per cycle per core (2 pipes × 16).
+- Waking 3 workers and waiting for them: 0.44 µs spinning, 6.9 µs on a condition variable. At ~170
+  products per token that is 0.07 ms vs 1.2 ms: spin between products, sleep only between tokens.
+
+The 143 matrices hold 1.728 G weights (the tied head alone is 0.262 G, 15%), all read every decoded token:
+
+| Format | GB/token | Floor ms/token | Ceiling tok/s |
+|---|---|---|---|
+| bf16 | 3.46 | 247 | 4.0 |
+| q8 (34 B / 32) | 1.84 | 132 | 7.6 |
+| q4 (18 B / 32) | 0.97 | 73 | 13.8 |
+
+Consequences:
+- **Decode is memory-bound.** dllama's 9.6 tok/s is 70% of the q4 ceiling. Within 10% of the floor
+  means **~12.5 tok/s with q4**; q8 everywhere cannot beat dllama at all. Going past 13.8 takes fewer bytes:
+  a q4 head is 11 ms of the 73, a smaller head format or fewer weights (speculative decoding) later.
+- **Prefill is compute-bound with huge headroom**: ~1.7 GMAC per token against 264 GMAC/s is ~6.5 ms, a
+  ceiling of ~150 tok/s before unpacking and attention costs (dllama: 11). Target: 60+ tok/s.
 
 ## Milestone 5: fast kernels on one Pi
 
 Every step ends with the model-level check against the reference, on a Pi.
 
-**5.0 Measure the roofline.** A `pim-bench` tool: read bandwidth with 1–4 threads over buffers larger than the
-2 MB L3, `sdot` throughput per core, thread wake-up latency. Outcome: the ms/token floor for each weight format,
-and the decode and prefill targets for the rest of the milestone.
+**5.0 Measure the roofline.** ✅ `pim-bench`: read bandwidth with 1–4 threads over buffers larger than the
+2 MB L3, `sdot` throughput per core, thread wake-up latency. Results and targets above.
 
 **5.1 Quantized weights in `.pim`.** `pim-convert --quant q4|q8`: blocks of 32 with an f16 scale, rows repacked
 for `sdot` (several rows interleaved so one load feeds several dot products). Matrices only; norms, conv
@@ -83,7 +113,7 @@ Constraint: pi1 browns out under load on its shared charger; plan for 3 nodes un
 
 ## Open questions
 
-- Is the Pi really at its bandwidth ceiling at 9.6 tok/s (5.0 answers it)? If so, decode gains come only from
-  bytes: 4-bit everywhere, a cheaper head, or speculative decoding later.
+- Why does bandwidth drop with threads (DRAM bank/page conflicts between streams)? Worth trying: fewer
+  decode threads, or threads walking the same region in interleaved small chunks.
 - q4 vs q40 quality: does block size or an int8 head make a measurable difference on this model?
 - Chat template: a small Jinja subset, or LFM3's format written by hand and verified against HF?
