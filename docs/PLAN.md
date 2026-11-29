@@ -114,9 +114,24 @@ block's activation sum). All 143 matrices of a token on pi4 (`pim-bench --model 
   **10.0 tok/s on pi4** over a 256-token answer: already past dllama's 9.6. The other ~17 ms per token
   are attention, norms and allocations in reference code, which 5.4 and 5.6 replace.
 
-**5.4 Attention and convolution state.** KV cache in f16; the six sliding layers keep a 256-entry ring, the six
-full layers grow. Conv state is 6 × 2048 per conv layer. Budget the KV memory against the 4 GB (with ~1 GB of q4
-weights, a long context is affordable; work out the number).
+**5.4 Attention and convolution state.** ✅ `src/lfm3_engine.hpp`: the fast single-token forward pass. KV
+cache in f16: the 6 full layers one slot per position up to `maxContext`, the 5 sliding layers a 256-slot ring
+(position p in slot p % 256, exactly their window). Conv state is a 6-row ring per conv layer. Buffers are
+allocated once; the KV cache is reserved but only touched as the sequence grows.
+
+- **Memory:** 12 KB per position (6 full layers × K and V × 512 × f16) plus 2.5 MB of sliding rings: 384 MB
+  at the default 32K context, which fits next to ~1 GB of q4 weights in 4 GB. LFM3's full 262K would need 3 GB.
+- **Correct:** against the exact q4 reference (dequantized weights, double), the engine's KL is 0.00078 on the
+  text (the reference with the same kernels: 0.00081) and 0.0032 on the 605-token chat (0.0023), past the
+  sliding window. Engine vs kernel reference differs by ~0.001–0.004: different samples of the int8 rounding
+  noise (f32 vs double norms move values across rounding boundaries), not f16 KV (rounding the reference's KV
+  to f16 changed nothing).
+- **Speed on pi4** (`pim-run`, bench prompt as a chat, 3 threads): **decode 11.6 tok/s** (dllama 9.6, +21%);
+  prompt 13.8 tok/s fed one token at a time (dllama 11.0). 4 threads: 11.0. Context length barely matters
+  yet (11.7 tok/s at 270 positions, 11.6 at 600).
+- **Where the 86 ms go** (timers, 128-token answer): products 80.3, SiLU 1.6, activation quantization 0.3,
+  attention 0.5, the rest 0.7. Spreading SiLU over the pool did not move the end-to-end number. Decode is
+  now the products: 80 ms against the 71.4 ms floor.
 
 **5.5 Prefill.** Batched products (a tile of tokens per weight block), where the work is compute-bound. Chunked
 prompts. Target: well above dllama's 11 tok/s.

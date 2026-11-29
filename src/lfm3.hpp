@@ -42,6 +42,10 @@ struct Lfm3Config {
     static Lfm3Config fromJson(const json::Value &config);
 };
 
+// A tensor of the model file, checked against the expected shape. Vectors are widened to f32.
+Matrix loadMatrix(const ModelFile &model, const std::string &name, size_t rows, size_t cols);
+std::vector<float> loadVector(const ModelFile &model, const std::string &name, size_t n);
+
 // The plain f32 forward pass, one token at a time: the reference the fast kernels are checked against.
 // Weights are used from the mapped file in their stored dtype, widened to f32 (exact for bf16 and f16;
 // q8 and q4 matrices are dequantized, so a quantized model measures the weight format alone); dot

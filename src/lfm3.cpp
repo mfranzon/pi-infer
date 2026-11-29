@@ -145,13 +145,13 @@ Lfm3Config Lfm3Config::fromJson(const json::Value &config) {
     return c;
 }
 
-static Matrix matrix(const ModelFile &model, const std::string &name, size_t rows, size_t cols) {
+Matrix loadMatrix(const ModelFile &model, const std::string &name, size_t rows, size_t cols) {
     const TensorInfo &t = model.tensor(name);
     require(t.shape == std::vector<uint64_t>{rows, cols}, "unexpected shape of " + name);
     return Matrix{model.data(t), t.dtype, rows, cols};
 }
 
-static std::vector<float> vector(const ModelFile &model, const std::string &name, size_t n) {
+std::vector<float> loadVector(const ModelFile &model, const std::string &name, size_t n) {
     const TensorInfo &t = model.tensor(name);
     require(t.numel() == n, "unexpected size of " + name);
     std::vector<float> v(n);
@@ -164,8 +164,8 @@ Lfm3Reference::Lfm3Reference(const ModelFile &model, int maxPositions)
     const Lfm3Config &c = config_;
     const size_t d = c.hiddenSize, ff = c.intermediateSize;
     const size_t qDim = size_t(c.numHeads) * c.headDim, kvDim = size_t(c.numKvHeads) * c.headDim;
-    embed_ = matrix(model, "model.embed_tokens.weight", c.vocabSize, d);
-    finalNorm_ = vector(model, "model.embedding_norm.weight", d);
+    embed_ = loadMatrix(model, "model.embed_tokens.weight", c.vocabSize, d);
+    finalNorm_ = loadVector(model, "model.embedding_norm.weight", d);
     fullInvFreq_ = invFrequencies(c.fullRope, c.headDim);
     slidingInvFreq_ = invFrequencies(c.slidingRope, c.headDim);
 
@@ -173,25 +173,25 @@ Lfm3Reference::Lfm3Reference(const ModelFile &model, int maxPositions)
         const std::string p = "model.layers." + std::to_string(i) + ".";
         Layer l;
         l.type = c.layerTypes[i];
-        l.operatorNorm = vector(model, p + "operator_norm.weight", d);
-        l.postOperatorNorm = vector(model, p + "post_operator_norm.weight", d);
-        l.ffnNorm = vector(model, p + "ffn_norm.weight", d);
-        l.postFfnNorm = vector(model, p + "post_ffn_norm.weight", d);
-        l.w1 = matrix(model, p + "feed_forward.w1.weight", ff, d);
-        l.w2 = matrix(model, p + "feed_forward.w2.weight", d, ff);
-        l.w3 = matrix(model, p + "feed_forward.w3.weight", ff, d);
+        l.operatorNorm = loadVector(model, p + "operator_norm.weight", d);
+        l.postOperatorNorm = loadVector(model, p + "post_operator_norm.weight", d);
+        l.ffnNorm = loadVector(model, p + "ffn_norm.weight", d);
+        l.postFfnNorm = loadVector(model, p + "post_ffn_norm.weight", d);
+        l.w1 = loadMatrix(model, p + "feed_forward.w1.weight", ff, d);
+        l.w2 = loadMatrix(model, p + "feed_forward.w2.weight", d, ff);
+        l.w3 = loadMatrix(model, p + "feed_forward.w3.weight", ff, d);
         if (l.type == Lfm3LayerType::Conv) {
-            l.inProj = matrix(model, p + "conv.in_proj.weight", 3 * d, d);
-            l.outProj = matrix(model, p + "conv.out_proj.weight", d, d);
-            l.convWeight = vector(model, p + "conv.conv.weight", d * c.convKernel); // [d, 1, kernel]
+            l.inProj = loadMatrix(model, p + "conv.in_proj.weight", 3 * d, d);
+            l.outProj = loadMatrix(model, p + "conv.out_proj.weight", d, d);
+            l.convWeight = loadVector(model, p + "conv.conv.weight", d * c.convKernel); // [d, 1, kernel]
         } else {
-            l.qProj = matrix(model, p + "self_attn.q_proj.weight", qDim, d);
-            l.kProj = matrix(model, p + "self_attn.k_proj.weight", kvDim, d);
-            l.vProj = matrix(model, p + "self_attn.v_proj.weight", kvDim, d);
-            l.oProj = matrix(model, p + "self_attn.o_proj.weight", d, qDim);
-            l.gateProj = matrix(model, p + "self_attn.gate_proj.weight", c.numHeads, d);
-            l.qNorm = vector(model, p + "self_attn.q_norm.weight", c.headDim);
-            l.kNorm = vector(model, p + "self_attn.k_norm.weight", c.headDim);
+            l.qProj = loadMatrix(model, p + "self_attn.q_proj.weight", qDim, d);
+            l.kProj = loadMatrix(model, p + "self_attn.k_proj.weight", kvDim, d);
+            l.vProj = loadMatrix(model, p + "self_attn.v_proj.weight", kvDim, d);
+            l.oProj = loadMatrix(model, p + "self_attn.o_proj.weight", d, qDim);
+            l.gateProj = loadMatrix(model, p + "self_attn.gate_proj.weight", c.numHeads, d);
+            l.qNorm = loadVector(model, p + "self_attn.q_norm.weight", c.headDim);
+            l.kNorm = loadVector(model, p + "self_attn.k_norm.weight", c.headDim);
         }
         layers_.push_back(std::move(l));
     }

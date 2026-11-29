@@ -71,6 +71,14 @@ uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-refer
     > tests/data/lfm3-reference.json
 ```
 
+## Running
+
+```sh
+./build/pim-run models/lfm3-1.7b-q4.pim "Explain how a CPU cache works." --chat    # --tokens N --threads N --context N
+```
+
+The fast engine (`src/lfm3_engine.hpp`): q4 / q8 matrices through the decode kernels, f16 KV cache, greedy.
+
 ## Machine limits
 
 ```sh

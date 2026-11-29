@@ -1,7 +1,8 @@
 // pim-quality <reference.pim> <candidate.pim>... [--text <file>]... [--chat <file>]... [--generate N]
 //
-// A candidate written kernels:<file.pim> runs its quantized products through the decode kernels (int8
-// activations) instead of dequantized f32 weights.
+// A model written kernels:<file.pim> runs its quantized products through the decode kernels (int8
+// activations) instead of dequantized f32 weights; engine:<file.pim> runs the fast engine
+// (src/lfm3_engine.hpp) instead of the reference.
 // How much a model file's weight format changes the model's predictions: the reference forward pass
 // (src/lfm3.hpp) runs the reference and every candidate in lockstep over the same tokens, and compares
 // their next-token distributions at every position:
@@ -13,6 +14,7 @@
 // covers text the model itself produces.
 
 #include "lfm3.hpp"
+#include "lfm3_engine.hpp"
 #include "mapped_file.hpp"
 #include "tokenizer.hpp"
 
@@ -46,7 +48,15 @@ struct Stats {
 struct Model {
     std::string path;
     std::unique_ptr<ModelFile> file;
-    std::unique_ptr<Lfm3Reference> forward;
+    std::unique_ptr<Lfm3Reference> reference;
+    std::unique_ptr<Lfm3Engine> engine;
+
+    void reset() { reference ? reference->reset() : engine->reset(); }
+    std::vector<float> forward(int32_t token) {
+        if (reference) return reference->forward(token);
+        const std::span<const float> logits = engine->decode(token);
+        return {logits.begin(), logits.end()};
+    }
 };
 
 void printRow(const std::string &name, const Stats &s, bool withPpl) {
@@ -60,13 +70,13 @@ void printRow(const std::string &name, const Stats &s, bool withPpl) {
 // model (index 0: the reference against itself, for its perplexity).
 std::vector<Stats> run(std::vector<Model> &models, std::vector<int32_t> tokens, size_t generate, bool scoreText) {
     std::vector<Stats> stats(models.size());
-    for (Model &m : models) m.forward->reset();
+    for (Model &m : models) m.reset();
     const size_t promptLength = tokens.size();
     for (size_t i = 0; i < tokens.size(); i++) {
         std::vector<std::vector<double>> logp;
         size_t refTop = 0;
         for (size_t k = 0; k < models.size(); k++) {
-            const std::vector<float> logits = models[k].forward->forward(tokens[i]);
+            const std::vector<float> logits = models[k].forward(tokens[i]);
             const size_t top = argmax(logits);
             if (k == 0) refTop = top;
             logp.push_back(logSoftmax(logits));
@@ -108,10 +118,14 @@ int main(int argc, char **argv) {
     try {
         std::vector<Model> models;
         for (const std::string &p : paths) {
-            const bool kernels = p.rfind("kernels:", 0) == 0;
-            Model m{p, std::make_unique<ModelFile>(kernels ? p.substr(8) : p), nullptr};
-            m.forward = std::make_unique<Lfm3Reference>(*m.file);
-            m.forward->useKernels = kernels;
+            const bool kernels = p.rfind("kernels:", 0) == 0, engine = p.rfind("engine:", 0) == 0;
+            Model m{p, std::make_unique<ModelFile>(kernels ? p.substr(8) : engine ? p.substr(7) : p), nullptr, nullptr};
+            if (engine) {
+                m.engine = std::make_unique<Lfm3Engine>(*m.file, Lfm3Engine::Options{4096, 3});
+            } else {
+                m.reference = std::make_unique<Lfm3Reference>(*m.file);
+                m.reference->useKernels = kernels;
+            }
             models.push_back(std::move(m));
         }
         const Tokenizer tok = Tokenizer::fromJsonText(models[0].file->file("tokenizer.json"));
