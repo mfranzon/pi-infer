@@ -57,6 +57,8 @@ uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-refer
 
 ## Milestones
 
+Next steps and what they are measured against: [docs/PLAN.md](docs/PLAN.md).
+
 1. ✅ Skeleton: Makefile, test runner
 2. ✅ Model file: safetensors → `.pim` converter, mmap loader, byte-exact verify
 3. ✅ Tokenizer: BPE from `tokenizer.json`, encode/decode identical to HF
