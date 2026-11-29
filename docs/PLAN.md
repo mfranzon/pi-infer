@@ -92,8 +92,27 @@ and then sleep on `std::atomic::wait` (a futex), so the steps of a token find th
 step with 4 threads takes 0.33 µs with the workers spinning and 4.4 µs to wake them (`pim-bench`): ~0.06 ms
 per token. The f32 reference uses it too: still within 3e-4 of HF on pi4, now 1.07 tok/s (was ~0.8). No TSan on either machine (see the tests' stress loops instead).
 
-**5.3 Decode kernels.** Activations quantized to int8 once per product; `sdot` q4×q8 and q8×q8 matvec; fused
-products that share an input (w1+w3; q+k+v+gate; in_proj). Target: within ~10% of the 5.0 bandwidth floor.
+**5.3 Decode kernels.** ✅ `src/kernels.hpp`: activations quantized to int8 (blocks of 32, f32 scale) once per
+input; q4×q8 and q8×q8 matvec with `sdot` by lane over the 4-row groups (q4: unsigned nibbles, minus 8 × the
+block's activation sum). All 143 matrices of a token on pi4 (`pim-bench --model ...-q4.pim`):
+
+| Threads | ms/token | GB/s | vs the 71.4 ms floor |
+|---|---|---|---|
+| 1 | 126.3 | 7.7 | compute-bound |
+| 2 | 83.9 | 11.6 | +18% |
+| **3** | **78.6** | **12.4** | **+10%** |
+| 4 | 82.7 | 11.8 | +16% |
+
+- int8 activations cost almost nothing (`pim-quality` with `kernels:` candidates, KL vs bf16): q4 0.1252 →
+  0.1265 on the text and 0.2063 → 0.2086 on the chat; q8 0.0008 → 0.0022 on the chat.
+- **Decode runs on 3 threads**: a 4th adds contention, not bandwidth (as in 5.0).
+- Fusing products into one parallel step gains <1% (81.6 vs 82.3 ms with 4 threads): the pool's wake-up is
+  too cheap to matter, so products stay separate.
+- One core does 7.7 GB/s of q4 against 10 for 5.0's synthetic loop; two blocks per iteration gained 4%.
+  More would let 2 threads reach the bandwidth limit, not needed for now.
+- The reference with `useKernels` (kernel products, everything else still the slow f32 reference) generates
+  **10.0 tok/s on pi4** over a 256-token answer: already past dllama's 9.6. The other ~17 ms per token
+  are attention, norms and allocations in reference code, which 5.4 and 5.6 replace.
 
 **5.4 Attention and convolution state.** KV cache in f16; the six sliding layers keep a 256-entry ring, the six
 full layers grow. Conv state is 6 × 2048 per conv layer. Budget the KV memory against the 4 GB (with ~1 GB of q4

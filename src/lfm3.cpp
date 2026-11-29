@@ -198,6 +198,17 @@ Lfm3Reference::Lfm3Reference(const ModelFile &model, int maxPositions)
     reset();
 }
 
+void Lfm3Reference::product(const Matrix &w, std::span<const float> x, std::span<float> y) {
+    if (!useKernels || !isQuantized(w.dtype)) {
+        matvec(w, x, y);
+        return;
+    }
+    require(x.size() == w.cols && y.size() == w.rows, "matvec shape");
+    quantizeActivations(x, quantized_);
+    const Product p{&w, y.data()};
+    pi::matvec(ThreadPool::shared(), std::span(&p, 1), quantized_);
+}
+
 void Lfm3Reference::reset() {
     position_ = 0;
     for (Layer &l : layers_) {
@@ -210,7 +221,7 @@ void Lfm3Reference::reset() {
 void Lfm3Reference::conv(Layer &l, const std::vector<float> &h, std::vector<float> &out) {
     const size_t d = config_.hiddenSize, k = config_.convKernel;
     std::vector<float> bcx(3 * d);
-    matvec(l.inProj, h, bcx);
+    product(l.inProj, h, bcx);
     // in_proj output chunks along channels, in this order: B, C, x
     const float *b = bcx.data(), *gate = bcx.data() + d, *x = bcx.data() + 2 * d;
 
@@ -226,7 +237,7 @@ void Lfm3Reference::conv(Layer &l, const std::vector<float> &h, std::vector<floa
     // shift the window
     std::copy(l.convState.begin() + d, l.convState.end(), l.convState.begin());
     std::copy(bx.begin(), bx.end(), l.convState.end() - d);
-    matvec(l.outProj, y, out);
+    product(l.outProj, y, out);
 }
 
 void Lfm3Reference::attention(Layer &l, const std::vector<float> &h, std::vector<float> &out) {
@@ -236,10 +247,10 @@ void Lfm3Reference::attention(Layer &l, const std::vector<float> &h, std::vector
     const std::vector<float> &invFreq = sliding ? slidingInvFreq_ : fullInvFreq_;
 
     std::vector<float> q(size_t(c.numHeads) * hd), k(kvDim), v(kvDim), gate(c.numHeads);
-    matvec(l.qProj, h, q);
-    matvec(l.kProj, h, k);
-    matvec(l.vProj, h, v);
-    matvec(l.gateProj, h, gate);
+    product(l.qProj, h, q);
+    product(l.kProj, h, k);
+    product(l.vProj, h, v);
+    product(l.gateProj, h, gate);
     for (int head = 0; head < c.numHeads; head++) {
         std::span<float> qh(q.data() + head * hd, hd);
         rmsnorm(qh, l.qNorm, c.normEps);
@@ -278,7 +289,7 @@ void Lfm3Reference::attention(Layer &l, const std::vector<float> &h, std::vector
             attended[head * hd + j] = static_cast<float>(sum / total) * g;
         }
     }
-    matvec(l.oProj, attended, out);
+    product(l.oProj, attended, out);
 }
 
 std::vector<float> Lfm3Reference::forward(int32_t token, bool computeLogits) {
@@ -301,10 +312,10 @@ std::vector<float> Lfm3Reference::forward(int32_t token, bool computeLogits) {
 
         h = x;
         rmsnorm(h, l.ffnNorm, c.normEps);
-        matvec(l.w1, h, gate);
-        matvec(l.w3, h, up);
+        product(l.w1, h, gate);
+        product(l.w3, h, up);
         for (size_t j = 0; j < gate.size(); j++) gate[j] = silu(gate[j]) * up[j];
-        matvec(l.w2, gate, out);
+        product(l.w2, gate, out);
         rmsnorm(out, l.postFfnNorm, c.normEps);
         for (size_t j = 0; j < d; j++) x[j] += out[j];
         if (onLayerOutput) onLayerOutput(i, x);
@@ -314,7 +325,7 @@ std::vector<float> Lfm3Reference::forward(int32_t token, bool computeLogits) {
 
     rmsnorm(x, finalNorm_, c.normEps);
     std::vector<float> logits(c.vocabSize);
-    matvec(embed_, x, logits);
+    product(embed_, x, logits);
     return logits;
 }
 

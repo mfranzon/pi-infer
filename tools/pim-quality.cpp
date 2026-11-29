@@ -1,5 +1,7 @@
 // pim-quality <reference.pim> <candidate.pim>... [--text <file>]... [--chat <file>]... [--generate N]
 //
+// A candidate written kernels:<file.pim> runs its quantized products through the decode kernels (int8
+// activations) instead of dequantized f32 weights.
 // How much a model file's weight format changes the model's predictions: the reference forward pass
 // (src/lfm3.hpp) runs the reference and every candidate in lockstep over the same tokens, and compares
 // their next-token distributions at every position:
@@ -106,8 +108,10 @@ int main(int argc, char **argv) {
     try {
         std::vector<Model> models;
         for (const std::string &p : paths) {
-            Model m{p, std::make_unique<ModelFile>(p), nullptr};
+            const bool kernels = p.rfind("kernels:", 0) == 0;
+            Model m{p, std::make_unique<ModelFile>(kernels ? p.substr(8) : p), nullptr};
             m.forward = std::make_unique<Lfm3Reference>(*m.file);
+            m.forward->useKernels = kernels;
             models.push_back(std::move(m));
         }
         const Tokenizer tok = Tokenizer::fromJsonText(models[0].file->file("tokenizer.json"));

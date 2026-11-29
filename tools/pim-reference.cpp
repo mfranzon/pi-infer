@@ -1,10 +1,11 @@
 // pim-reference <model.pim> --check <reference.json> [--tolerance T]
-// pim-reference <model.pim> <prompt> [--tokens N]
+// pim-reference <model.pim> <prompt> [--tokens N] [--kernels]
 //
 // Runs the f32 reference forward pass (src/lfm3.hpp). --check compares it with what HF transformers
 // computed (tools/gen-lfm3-reference.py): logits at the recorded positions, the log-sum-exp over the whole
 // vocabulary, the greedy continuation, and each layer's output. Otherwise it greedily continues a
-// prompt (chat formatting is the caller's: write <|im_start|>... yourself).
+// prompt (chat formatting is the caller's: write <|im_start|>... yourself). --kernels runs quantized
+// products through the decode kernels (src/kernels.hpp).
 
 #include "lfm3.hpp"
 #include "mapped_file.hpp"
@@ -123,23 +124,27 @@ static int check(const ModelFile &model, const std::string &path, double toleran
     return failures ? 1 : 0;
 }
 
-static int generate(const ModelFile &model, const std::string &text, int count) {
+static int generate(const ModelFile &model, const std::string &text, int count, bool kernels) {
     const Tokenizer tok = Tokenizer::fromJsonText(model.file("tokenizer.json"));
     Lfm3Reference ref(model);
+    ref.useKernels = kernels;
     const std::vector<int32_t> prompt = tok.encode(text);
     std::vector<float> logits;
     for (size_t i = 0; i < prompt.size(); i++) logits = ref.forward(prompt[i], i + 1 == prompt.size());
     const auto start = std::chrono::steady_clock::now();
+    int forwards = 0; // timed: forward passes of generated tokens
     for (int i = 0; i < count; i++) {
         const int32_t next = argmax(logits);
         const std::string &bytes = tok.tokenBytes(next);
         std::fwrite(bytes.data(), 1, bytes.size(), stdout);
         std::fflush(stdout);
-        if (tok.isSpecial(next) && bytes == "<|im_end|>") break;
+        if ((tok.isSpecial(next) && bytes == "<|im_end|>") || i + 1 == count) break;
         logits = ref.forward(next);
+        forwards++;
     }
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    std::fprintf(stderr, "\n%zu prompt tokens, %.2f tokens/s generating\n", prompt.size(), count / s);
+    std::fprintf(stderr, "\n%zu prompt tokens, %d generated, %.2f tokens/s generating\n", prompt.size(), forwards + 1,
+        forwards / s);
     return 0;
 }
 
@@ -147,22 +152,24 @@ int main(int argc, char **argv) {
     std::string modelPath, checkPath, prompt;
     double tolerance = 2e-3; // f32 vs HF f32 measured 3e-4 at logits ~25
     int count = 32;
+    bool kernels = false;
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
         if (arg == "--check" && i + 1 < argc) checkPath = argv[++i];
         else if (arg == "--tolerance" && i + 1 < argc) tolerance = std::stod(argv[++i]);
         else if (arg == "--tokens" && i + 1 < argc) count = std::stoi(argv[++i]);
+        else if (arg == "--kernels") kernels = true;
         else if (modelPath.empty()) modelPath = arg;
         else prompt = arg;
     }
     if (modelPath.empty() || (checkPath.empty() == prompt.empty())) {
         std::fprintf(stderr, "usage: pim-reference <model.pim> --check <reference.json> [--tolerance T]\n"
-                             "       pim-reference <model.pim> <prompt> [--tokens N]\n");
+                             "       pim-reference <model.pim> <prompt> [--tokens N] [--kernels]\n");
         return 2;
     }
     try {
         const ModelFile model(modelPath);
-        return checkPath.empty() ? generate(model, prompt, count) : check(model, checkPath, tolerance);
+        return checkPath.empty() ? generate(model, prompt, count, kernels) : check(model, checkPath, tolerance);
     } catch (const std::exception &e) {
         std::fprintf(stderr, "error: %s\n", e.what());
         return 1;

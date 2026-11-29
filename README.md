@@ -39,6 +39,9 @@ lockstep: KL divergence, top-1 agreement, perplexity):
     --text tests/data/bench-prompt.txt --chat tests/data/bench-prompt.txt --generate 256
 ```
 
+`kernels:<file.pim>` as a candidate (and `pim-reference --kernels`) runs the quantized products through the
+decode kernels (`src/kernels.hpp`: int8 activations, `sdot` over the packed rows) instead of dequantized weights.
+
 ## Tokenizer
 
 Byte-level BPE read from the HF `tokenizer.json`, same ids as HF `tokenizers` (`src/tokenizer.hpp`). The split

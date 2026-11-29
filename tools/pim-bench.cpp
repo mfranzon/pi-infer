@@ -6,9 +6,13 @@
 //   - sdot throughput per core with the data in registers (the prefill compute ceiling);
 //   - the round trip of an empty ThreadPool step, with the workers spinning and asleep.
 // With --model it turns the bandwidth into a per-token floor for each weight format: every matrix,
-// tied head included, is read once per decoded token.
+// tied head included, is read once per decoded token. If the model's matrices are quantized, it then
+// times the decode kernels over all of them, as one token would: each matrix its own parallel step, and
+// all of them in a single step (what fusing products could gain at most).
 
+#include "kernels.hpp"
 #include "model_file.hpp"
+#include "quant.hpp"
 #include "thread_pool.hpp"
 
 #include <arm_neon.h>
@@ -20,6 +24,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -174,6 +179,53 @@ static double poolRoundTripUs(int threads, std::chrono::microseconds spin, std::
     return total / steps * 1e6;
 }
 
+// ms per token for the products of every quantized matrix in `model`, best of `tokens`.
+static void decodeProducts(const ModelFile &model, int threads, int tokens) {
+    std::vector<Matrix> matrices;
+    uint64_t bytes = 0;
+    for (const TensorInfo &t : model.tensors())
+        if (isQuantized(t.dtype)) matrices.push_back({model.data(t), t.dtype, t.shape[0], t.shape[1]}), bytes += t.nbytes;
+    if (matrices.empty()) return;
+    std::map<size_t, QuantizedActivations> inputs; // one random input per width
+    size_t maxRows = 0;
+    for (const Matrix &m : matrices) {
+        maxRows = std::max(maxRows, m.rows);
+        if (inputs.count(m.cols)) continue;
+        std::vector<float> x(m.cols);
+        for (size_t i = 0; i < x.size(); i++) x[i] = float(int(i * 2654435761u % 2001) - 1000) / 1000.0f;
+        quantizeActivations(x, inputs[m.cols]);
+    }
+    std::vector<std::vector<float>> outputs;
+    for (const Matrix &m : matrices) outputs.emplace_back(m.rows);
+
+    ThreadPool pool(threads);
+    double separate = 1e9, single = 1e9;
+    for (int t = 0; t < tokens; t++) {
+        auto start = Clock::now();
+        for (size_t i = 0; i < matrices.size(); i++) {
+            const Product p{&matrices[i], outputs[i].data()};
+            matvec(pool, std::span(&p, 1), inputs[matrices[i].cols]);
+        }
+        separate = std::min(separate, seconds(start));
+        // one step: every thread takes its share of every matrix
+        start = Clock::now();
+        pool.run([&](int thread, int threads) {
+            for (size_t i = 0; i < matrices.size(); i++) {
+                const size_t groups = matrices[i].rows / kQuantRows;
+                matvecRowGroups(matrices[i], inputs[matrices[i].cols], groups * thread / threads,
+                    groups * (thread + 1) / threads, outputs[i].data());
+            }
+        });
+        single = std::min(single, seconds(start));
+    }
+    std::printf("\ndecode kernels over %zu matrices, %.3f GB, %d threads (best of %d tokens)\n", matrices.size(),
+        double(bytes) / 1e9, pool.size(), tokens);
+    std::printf("  one step per matrix:  %6.1f ms/token  %5.2f GB/s  %5.1f tok/s ceiling\n", separate * 1e3,
+        double(bytes) / separate / 1e9, 1 / separate);
+    std::printf("  one step in total:    %6.1f ms/token  %5.2f GB/s  %5.1f tok/s ceiling\n", single * 1e3,
+        double(bytes) / single / 1e9, 1 / single);
+}
+
 int main(int argc, char **argv) {
     std::string modelPath;
     size_t mb = 512;
@@ -241,5 +293,9 @@ int main(int argc, char **argv) {
         }
     }
     std::free(buf);
+    if (!modelPath.empty()) {
+        const ModelFile model(modelPath);
+        for (int t = 1; t <= maxThreads; t++) decodeProducts(model, t, 10);
+    }
     return sink.load() == 42 ? 3 : 0; // never true; makes the sink observable
 }

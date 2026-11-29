@@ -2,6 +2,7 @@
 
 #include "dtype.hpp"
 #include "json.hpp"
+#include "kernels.hpp"
 #include "model_file.hpp"
 
 #include <cstdint>
@@ -41,13 +42,6 @@ struct Lfm3Config {
     static Lfm3Config fromJson(const json::Value &config);
 };
 
-// A weight matrix [rows, cols], row-major, in the model file.
-struct Matrix {
-    const uint8_t *data = nullptr;
-    DType dtype = DType::F32;
-    size_t rows = 0, cols = 0;
-};
-
 // The plain f32 forward pass, one token at a time: the reference the fast kernels are checked against.
 // Weights are used from the mapped file in their stored dtype, widened to f32 (exact for bf16 and f16;
 // q8 and q4 matrices are dequantized, so a quantized model measures the weight format alone); dot
@@ -63,6 +57,10 @@ public:
     // Feeds `token` at the next position. Returns the logits for the following token, or nothing when
     // computeLogits is false (prompt tokens whose logits nobody reads).
     std::vector<float> forward(int32_t token, bool computeLogits = true);
+
+    // Quantized matrices through the decode kernels (int8 activations, src/kernels.hpp) instead of
+    // dequantized f32 weights: what the fast engine computes, for measuring the kernels' effect.
+    bool useKernels = false;
 
     // Called with each layer's output during forward(), for comparing hidden states.
     std::function<void(int layer, std::span<const float> hidden)> onLayerOutput;
@@ -82,6 +80,7 @@ private:
         std::vector<float> keys, values; // [position, kvHeads * headDim]
     };
 
+    void product(const Matrix &w, std::span<const float> x, std::span<float> y);
     void conv(Layer &layer, const std::vector<float> &h, std::vector<float> &out);
     void attention(Layer &layer, const std::vector<float> &h, std::vector<float> &out);
 
@@ -92,6 +91,7 @@ private:
     std::vector<float> finalNorm_;
     std::vector<Layer> layers_;
     std::vector<float> fullInvFreq_, slidingInvFreq_;
+    QuantizedActivations quantized_;
 };
 
 } // namespace pi
