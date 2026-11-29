@@ -1,12 +1,15 @@
 // pim-convert <hf-model-folder> <out.pim> [--dtype bf16|f16|f32]
 //
-// Copies a Hugging Face model (config.json + safetensors) into one .pim file. Matrices take --dtype
-// (default bf16, lossless for bf16 checkpoints); vectors and other small tensors are always f32.
+// Copies a Hugging Face model (safetensors and its text files) into one .pim file. Matrices take
+// --dtype (default bf16, lossless for bf16 checkpoints); vectors and other small tensors are always f32.
+// config.json and tokenizer.json are required; the tokenizer is loaded once to reject one this engine
+// would tokenize differently from HF.
 
 #include "json.hpp"
 #include "model_file.hpp"
 #include "safetensors.hpp"
 #include "strings.hpp"
+#include "tokenizer.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -16,6 +19,10 @@
 using namespace pi;
 
 static constexpr uint64_t kSmallTensor = 65536;
+
+// Embedded verbatim, in this order. The first two are required.
+static constexpr const char *kEmbeddedFiles[] = {"config.json", "tokenizer.json", "tokenizer_config.json",
+    "special_tokens_map.json", "generation_config.json", "chat_template.jinja"};
 
 static DType targetDType(const SourceTensor &t, DType matrixType) {
     return t.shape.size() >= 2 && t.numel() >= kSmallTensor ? matrixType : DType::F32;
@@ -37,8 +44,13 @@ int main(int argc, char **argv) {
             return 2;
         }
 
-        const std::string configText = readTextFile((std::filesystem::path(folder) / "config.json").string());
-        const json::Value config = json::parse(configText);
+        std::vector<EmbeddedFile> files;
+        for (const char *name : kEmbeddedFiles) {
+            const std::filesystem::path p = std::filesystem::path(folder) / name;
+            if (files.size() < 2 || std::filesystem::exists(p)) files.push_back({name, readTextFile(p.string())});
+        }
+        const json::Value config = json::parse(files[0].content);
+        const Tokenizer tokenizer = Tokenizer::fromJsonText(files[1].content);
         const SafeTensorsModel source(folder);
 
         std::vector<const SourceTensor *> order;
@@ -57,9 +69,10 @@ int main(int argc, char **argv) {
         }
 
         const json::Value *modelType = config.find("model_type");
-        std::printf("%s: %zu tensors, %.2f GB as %s\n", modelType ? modelType->asString().c_str() : "model",
-            plans.size(), double(totalBytes) / 1e9, dtypeName(matrixType));
-        writeModelFile(outPath, configText, plans, [](size_t done, size_t total) {
+        std::printf("%s: %zu tensors, %.2f GB as %s; %zu files, tokenizer with %zu tokens\n",
+            modelType ? modelType->asString().c_str() : "model", plans.size(), double(totalBytes) / 1e9,
+            dtypeName(matrixType), files.size(), tokenizer.vocabSize());
+        writeModelFile(outPath, files, plans, [](size_t done, size_t total) {
             std::printf("\r%zu/%zu", done, total);
             std::fflush(stdout);
         });

@@ -23,6 +23,7 @@ std::vector<std::string_view> preTokenize(std::string_view text);
 class Tokenizer {
 public:
     static Tokenizer load(const std::string &tokenizerJsonPath);
+    static Tokenizer fromJsonText(std::string_view tokenizerJson); // e.g. ModelFile::file("tokenizer.json")
     explicit Tokenizer(const json::Value &tokenizerJson);
 
     // Added tokens ("<|im_start|>", "<think>", ...) written in the text become their ids.

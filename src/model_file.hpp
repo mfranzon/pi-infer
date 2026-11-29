@@ -12,16 +12,17 @@
 
 // The .pim model file: one file, mapped read-only, every tensor 64-byte aligned.
 //
-//   "PIMF" u32 version  u32 configLength  u32 tensorCount  u64 dataOffset
-//   config: the model's HF config.json, verbatim
+//   "PIMF" u32 version  u32 fileCount  u32 tensorCount  u64 dataOffset
+//   per file: u32 nameLength, name, u64 length, bytes
 //   per tensor: u32 nameLength, name, u32 dtype, u32 rank, u64 shape[rank], u64 offset, u64 nbytes
 //   zero padding up to dataOffset, then the tensor data (offsets are relative to dataOffset)
 //
-// Little endian, as on every machine this runs on.
+// The files are the model's HF text files, verbatim: config.json (always), tokenizer.json,
+// chat_template.jinja and the like. Little endian, as on every machine this runs on.
 namespace pi {
 
 inline constexpr char kModelMagic[4] = {'P', 'I', 'M', 'F'};
-inline constexpr uint32_t kModelVersion = 1;
+inline constexpr uint32_t kModelVersion = 2;
 inline constexpr uint64_t kTensorAlignment = 64;
 
 struct TensorInfo {
@@ -37,8 +38,11 @@ class ModelFile {
 public:
     explicit ModelFile(const std::string &path);
 
-    const std::string &configText() const { return configText_; }
     const json::Value &config() const { return config_; }
+    // An embedded file's bytes, pointing into the mapped file.
+    const std::vector<std::pair<std::string, std::string_view>> &files() const { return files_; }
+    const std::string_view *findFile(std::string_view name) const;
+    std::string_view file(std::string_view name) const; // throws if missing
     const std::vector<TensorInfo> &tensors() const { return tensors_; }
     const TensorInfo *find(std::string_view name) const;
     const TensorInfo &tensor(std::string_view name) const; // throws if missing
@@ -47,7 +51,7 @@ public:
 
 private:
     MappedFile file_;
-    std::string configText_;
+    std::vector<std::pair<std::string, std::string_view>> files_;
     json::Value config_;
     std::vector<TensorInfo> tensors_;
     std::unordered_map<std::string, size_t> index_;
@@ -62,8 +66,14 @@ struct TensorPlan {
     std::function<void(uint8_t *dst)> fill;
 };
 
+struct EmbeddedFile {
+    std::string name;
+    std::string content;
+};
+
 // Writes path.tmp, then renames it, so a crash never leaves a half-written model behind.
-void writeModelFile(const std::string &path, const std::string &configText, const std::vector<TensorPlan> &tensors,
+// files must include config.json.
+void writeModelFile(const std::string &path, const std::vector<EmbeddedFile> &files, const std::vector<TensorPlan> &tensors,
     const std::function<void(size_t done, size_t total)> &progress = nullptr);
 
 } // namespace pi

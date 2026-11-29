@@ -42,7 +42,8 @@ TEST(model_file_roundtrip) {
     const std::string path = tempPath("roundtrip.pim");
     const std::vector<float> a = {1.0f, -2.0f, 3.5f};
     const std::vector<float> b = {0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 5.5f};
-    writeModelFile(path, R"({"model_type": "test", "hidden_size": 3})",
+    const std::string blob(100000, 'x'); // a tokenizer.json-sized file must not upset alignment
+    writeModelFile(path, {{"config.json", R"({"model_type": "test", "hidden_size": 3})"}, {"blob.txt", blob}, {"empty", ""}},
         {
             TensorPlan{"a", DType::F32, {3}, [&](uint8_t *dst) { std::memcpy(dst, a.data(), 12); }},
             TensorPlan{"layers.0.b", DType::BF16, {2, 3},
@@ -51,6 +52,11 @@ TEST(model_file_roundtrip) {
     {
         const ModelFile m(path);
         CHECK(m.config()["hidden_size"].asInt() == 3);
+        CHECK(m.files().size() == 3);
+        CHECK(m.file("blob.txt") == blob);
+        CHECK(m.findFile("empty") && m.findFile("empty")->empty());
+        CHECK(m.findFile("tokenizer.json") == nullptr);
+        CHECK_THROWS(m.file("tokenizer.json"));
         CHECK(m.tensors().size() == 2);
         const TensorInfo &ta = m.tensor("a");
         CHECK(ta.dtype == DType::F32 && ta.shape == std::vector<uint64_t>{3});
@@ -73,4 +79,10 @@ TEST(model_file_roundtrip) {
     std::ofstream(path, std::ios::binary | std::ios::trunc) << "GGUF and more bytes here";
     CHECK_THROWS(ModelFile(path));
     std::filesystem::remove(path);
+}
+
+TEST(model_file_requires_config) {
+    const std::string path = tempPath("noconfig.pim");
+    CHECK_THROWS(writeModelFile(path, {{"tokenizer.json", "{}"}}, {}));
+    CHECK(!std::filesystem::exists(path) && !std::filesystem::exists(path + ".tmp"));
 }

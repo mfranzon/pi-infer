@@ -19,9 +19,10 @@ test: build/tests
 	./build/tests
 
 # Checks the tokenizer against Hugging Face output (tests/data, from tools/gen-tokenizer-fixtures.py).
-TOKENIZER_JSON ?= ../pi-engine/models/lfm3-1.7b/tokenizer.json
+# TOKENIZER: a .pim or a tokenizer.json.
+TOKENIZER ?= models/lfm3-1.7b-bf16.pim
 check-tokenizer: build/pim-tokenize
-	./build/pim-tokenize $(TOKENIZER_JSON) --check tests/data/lfm3-tokenizer.json
+	./build/pim-tokenize $(TOKENIZER) --check tests/data/lfm3-tokenizer.json
 
 build/obj/%.o: %.cpp
 	@mkdir -p $(dir $@)

@@ -1,10 +1,11 @@
-// pim-tokenize <tokenizer.json> <text>
-// pim-tokenize <tokenizer.json> --check <fixtures.json>
+// pim-tokenize <model.pim | tokenizer.json> <text>
+// pim-tokenize <model.pim | tokenizer.json> --check <fixtures.json>
 //
 // Prints the tokens of a text, or checks the tokenizer against fixtures written by
 // tools/gen-tokenizer-fixtures.py from Hugging Face `tokenizers`: pre-tokenizer pieces, ids and decode.
 
 #include "mapped_file.hpp"
+#include "model_file.hpp"
 #include "tokenizer.hpp"
 
 #include <chrono>
@@ -75,15 +76,20 @@ static int check(const Tokenizer &tok, const std::string &path) {
     return failures ? 1 : 0;
 }
 
+static Tokenizer loadTokenizer(const std::string &path) {
+    if (path.ends_with(".pim")) return Tokenizer::fromJsonText(ModelFile(path).file("tokenizer.json"));
+    return Tokenizer::load(path);
+}
+
 int main(int argc, char **argv) {
     if (argc != 3 && !(argc == 4 && std::string(argv[2]) == "--check")) {
-        std::fprintf(stderr, "usage: pim-tokenize <tokenizer.json> <text>\n"
-                             "       pim-tokenize <tokenizer.json> --check <fixtures.json>\n");
+        std::fprintf(stderr, "usage: pim-tokenize <model.pim | tokenizer.json> <text>\n"
+                             "       pim-tokenize <model.pim | tokenizer.json> --check <fixtures.json>\n");
         return 2;
     }
     try {
         const auto start = std::chrono::steady_clock::now();
-        const Tokenizer tok = Tokenizer::load(argv[1]);
+        const Tokenizer tok = loadTokenizer(argv[1]);
         std::fprintf(stderr, "loaded %zu tokens in %.2f s\n", tok.vocabSize(), secondsSince(start));
         if (argc == 4) return check(tok, argv[3]);
 

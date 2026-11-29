@@ -16,8 +16,10 @@ make test
 
 ## Model files
 
-A `.pim` file is one mmap-able file: the model's HF `config.json` verbatim, a tensor table, and every tensor
-64-byte aligned (layout in `src/model_file.hpp`). Matrices keep their HF names and shapes.
+A `.pim` file is one mmap-able file holding everything needed to run the model: the HF text files verbatim
+(`config.json`, `tokenizer.json`, `chat_template.jinja`, ...), a tensor table, and every tensor 64-byte aligned
+(layout in `src/model_file.hpp`). Matrices keep their HF names and shapes. The format has no compatibility
+promise: when its version changes, convert again.
 
 ```sh
 ./build/pim-convert path/to/LFM3-1.7B models/lfm3-1.7b-bf16.pim            # --dtype bf16 (default) | f16 | f32
@@ -31,8 +33,8 @@ regex is matched by hand, not by a regex engine; its Unicode classes (`src/unico
 HF `tokenizers` itself, so they follow its Unicode version.
 
 ```sh
-./build/pim-tokenize path/to/LFM3-1.7B/tokenizer.json "Hello, world"
-make check-tokenizer        # ~3000 texts against HF output; TOKENIZER_JSON=... to point elsewhere
+./build/pim-tokenize models/lfm3-1.7b-bf16.pim "Hello, world"     # or a tokenizer.json
+make check-tokenizer        # ~3000 texts against HF output; TOKENIZER=... to point elsewhere
 
 # Regenerating (needs uv):
 uv run --with tokenizers python -I tools/gen-unicode-tables.py path/to/tokenizer.json > src/unicode_tables.cpp

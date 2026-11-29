@@ -181,7 +181,9 @@ std::vector<std::string_view> preTokenize(std::string_view text) {
     return pieces;
 }
 
-Tokenizer Tokenizer::load(const std::string &path) { return Tokenizer(json::parse(readTextFile(path))); }
+Tokenizer Tokenizer::load(const std::string &path) { return fromJsonText(readTextFile(path)); }
+
+Tokenizer Tokenizer::fromJsonText(std::string_view text) { return Tokenizer(json::parse(text)); }
 
 Tokenizer::Tokenizer(const json::Value &root) {
     checkPipeline(root);

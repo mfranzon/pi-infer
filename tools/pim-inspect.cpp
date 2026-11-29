@@ -1,12 +1,16 @@
 // pim-inspect <model.pim> [--list] [--verify <hf-model-folder>]
 //
 // Prints what a .pim file holds. --verify checks every tensor against the Hugging Face source:
-// same names, same shapes, and the same bytes after the same dtype conversion.
+// same names, same shapes, and the same bytes after the same dtype conversion; and every embedded
+// file against the file of the same name in the folder.
 
 #include "model_file.hpp"
 #include "safetensors.hpp"
 
+#include "mapped_file.hpp"
+
 #include <cstdio>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -42,6 +46,12 @@ static int verify(const ModelFile &model, const std::string &folder) {
             failures++;
         }
     }
+    for (const auto &[name, bytes] : model.files()) {
+        if (readTextFile((std::filesystem::path(folder) / name).string()) != bytes) {
+            std::printf("FILE     %s\n", name.c_str());
+            failures++;
+        }
+    }
     if (model.tensors().size() != source.tensors().size()) {
         std::printf("COUNT    %zu tensors in the model, %zu in the source\n", model.tensors().size(),
             source.tensors().size());
@@ -51,7 +61,8 @@ static int verify(const ModelFile &model, const std::string &folder) {
         std::printf("verify: %zu problems\n", failures);
         return 1;
     }
-    std::printf("verify: all %zu tensors match %s\n", source.tensors().size(), folder.c_str());
+    std::printf("verify: all %zu tensors and %zu files match %s\n", source.tensors().size(), model.files().size(),
+        folder.c_str());
     return 0;
 }
 
@@ -77,6 +88,7 @@ int main(int argc, char **argv) {
         std::printf("%s: %s, %zu tensors, %.2f GB of weights, %.2f GB file\n", path.c_str(),
             modelType ? modelType->asString().c_str() : "?", model.tensors().size(), double(dataBytes) / 1e9,
             double(model.fileSize()) / 1e9);
+        for (const auto &[name, bytes] : model.files()) std::printf("  file  %-24s %zu bytes\n", name.c_str(), bytes.size());
         if (list) {
             for (const TensorInfo &t : model.tensors())
                 std::printf("  %-5s %-22s %s\n", dtypeName(t.dtype), shapeText(t.shape).c_str(), t.name.c_str());

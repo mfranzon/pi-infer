@@ -1,5 +1,6 @@
 #include "model_file.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -32,13 +33,14 @@ public:
     std::string text(uint64_t n) { return std::string(reinterpret_cast<const char *>(bytes(n)), n); }
     uint64_t position() const { return pos_; }
 
-private:
     const uint8_t *bytes(uint64_t n) {
         if (n > size_ - pos_) throw std::runtime_error("model file: truncated header");
         const uint8_t *p = data_ + pos_;
         pos_ += n;
         return p;
     }
+
+private:
     const uint8_t *data_;
     uint64_t size_;
     uint64_t pos_ = 0;
@@ -64,12 +66,19 @@ ModelFile::ModelFile(const std::string &path) : file_(path) {
     if (r.text(4) != std::string(kModelMagic, 4)) throw std::runtime_error("not a .pim model file: " + path);
     const uint32_t version = r.get<uint32_t>();
     if (version != kModelVersion)
-        throw std::runtime_error("unsupported .pim version " + std::to_string(version) + ": " + path);
-    const uint32_t configLength = r.get<uint32_t>();
+        throw std::runtime_error("unsupported .pim version " + std::to_string(version) + " (this build reads " +
+                                 std::to_string(kModelVersion) + ", convert the model again): " + path);
+    const uint32_t fileCount = r.get<uint32_t>();
     const uint32_t tensorCount = r.get<uint32_t>();
     dataOffset_ = r.get<uint64_t>();
-    configText_ = r.text(configLength);
-    config_ = json::parse(configText_);
+    for (uint32_t i = 0; i < fileCount; i++) {
+        std::string name = r.text(r.get<uint32_t>());
+        const uint64_t length = r.get<uint64_t>();
+        const uint8_t *bytes = r.bytes(length);
+        if (findFile(name)) throw std::runtime_error("model file: duplicate file " + name);
+        files_.emplace_back(std::move(name), std::string_view(reinterpret_cast<const char *>(bytes), length));
+    }
+    config_ = json::parse(file("config.json"));
 
     if (dataOffset_ > file_.size() || dataOffset_ % kTensorAlignment != 0)
         throw std::runtime_error("model file: bad data offset");
@@ -97,6 +106,18 @@ ModelFile::ModelFile(const std::string &path) : file_(path) {
     if (r.position() > dataOffset_) throw std::runtime_error("model file: header overlaps data");
 }
 
+const std::string_view *ModelFile::findFile(std::string_view name) const {
+    for (const auto &[n, bytes] : files_)
+        if (n == name) return &bytes;
+    return nullptr;
+}
+
+std::string_view ModelFile::file(std::string_view name) const {
+    const std::string_view *f = findFile(name);
+    if (!f) throw std::runtime_error("model file: missing file " + std::string(name));
+    return *f;
+}
+
 const TensorInfo *ModelFile::find(std::string_view name) const {
     const auto it = index_.find(std::string(name));
     return it == index_.end() ? nullptr : &tensors_[it->second];
@@ -108,16 +129,23 @@ const TensorInfo &ModelFile::tensor(std::string_view name) const {
     return *t;
 }
 
-void writeModelFile(const std::string &path, const std::string &configText, const std::vector<TensorPlan> &tensors,
-    const std::function<void(size_t, size_t)> &progress) {
+void writeModelFile(const std::string &path, const std::vector<EmbeddedFile> &files,
+    const std::vector<TensorPlan> &tensors, const std::function<void(size_t, size_t)> &progress) {
+    if (std::none_of(files.begin(), files.end(), [](const EmbeddedFile &f) { return f.name == "config.json"; }))
+        throw std::runtime_error("model file: no config.json to embed");
     Writer header;
     header.text(std::string(kModelMagic, 4));
     header.put<uint32_t>(kModelVersion);
-    header.put<uint32_t>(uint32_t(configText.size()));
+    header.put<uint32_t>(uint32_t(files.size()));
     header.put<uint32_t>(uint32_t(tensors.size()));
     const size_t dataOffsetAt = header.bytes().size();
     header.put<uint64_t>(0);
-    header.text(configText);
+    for (const EmbeddedFile &f : files) {
+        header.put<uint32_t>(uint32_t(f.name.size()));
+        header.text(f.name);
+        header.put<uint64_t>(f.content.size());
+        header.text(f.content);
+    }
 
     std::vector<uint64_t> sizes;
     uint64_t offset = 0;
