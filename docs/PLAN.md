@@ -202,7 +202,7 @@ from its files so no model code runs). What the template does that matters later
   the text it is later shown. 6.3 has to re-prefill from where they differ, not just append.
 - `parseAssistantReply` splits a reply as the tokenizer config's response template does
   (`<think>\n?` … `</think>\s*`).
-- Tools, tool turns, images and video throw for now. `isKnownChatTemplate` checks the embedded template byte
+- Images and video throw. (Tools and tool turns: 6.5.) `isKnownChatTemplate` checks the embedded template byte
   for byte (FNV-1a); `pim-run --chat [--system T] [--no-think]` warns if it differs.
 - `pim-quality --chat` keeps its own fixed wrapping (no `<think>`), so its numbers stay comparable.
 
@@ -234,8 +234,8 @@ completions over a small HTTP/1.1 server of our own (`src/http.hpp`, POSIX socke
   or a top-level `enable_thinking`. Thinking comes back in `reasoning_content` (as llama-server and vLLM send it;
   `--think-inline` puts it in content as `<think>…</think>`, as dllama-api does).
 - `response_format` json_object / json_schema is asked for in words at the end of the last user message (what
-  Local Office does for dllama): not enforced. Ignored and logged: tools, tool_choice, stop. Tool turns and
-  images are refused with 400.
+  Local Office does for dllama): not enforced. Ignored and logged: stop (tools: 6.5). Images are refused
+  with 400.
 - Requests that extend the conversation reuse the engine's work (`ChatSession`, 6.3); a client that disconnects
   stops its stream. The think tags are not sampled where they cannot belong (`<think>` never, `</think>` only
   while thinking): with thinking off the 1.7B model otherwise sometimes answers twice around a stray `</think>`.
@@ -244,9 +244,34 @@ completions over a small HTTP/1.1 server of our own (`src/http.hpp`, POSIX socke
   the Mac and on pi2 through an SSH tunnel (Local Office only talks to localhost); 12 tok/s on pi2. Also
   checked with the `openai` Python client: plain, streamed with usage, cached tokens reported on a follow-up turn.
 
-**6.5 Tool calling** (next): LFM3's template renders `tools` into the system prompt and replies
-`<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`; render tools and tool turns,
-parse calls into `tool_calls` (streamed by index, as Local Office's agent loop accumulates them).
+**6.5 Tool calling.** ✅ `tools` in a request are rendered as LFM3's template does (each function's JSON, as
+Python's `json.dumps` writes it, in `<tools>` after the system prompt; `defer_loading` tools left out), and so
+are assistant `tool_calls` (`<tool_call>\n<function=f>\n<parameter=k>\nv\n</parameter>\n</function>\n</tool_call>`,
+arguments that OpenAI sends as JSON text parsed first) and `tool` turns (`<tool_response>`; consecutive results
+with the same `tool_call_id` share one, a part per line).
+- Replies are parsed as HF `parse_response` does with the tokenizer config's `response_template`
+  (`parseAssistantReply`): thinking and content trimmed, each `<tool_call>` region a call, its
+  `<parameter=k>` values strings cast by the tool's schema (`integer`, `number`, `boolean`, `null`, `object`,
+  `array`, in the order the schema lists them, else the text). As in HF, content around calls keeps only the
+  text after the last one.
+- `src/json.hpp`: numbers remember whether they were written as integers, and `dumpsPython` writes JSON as
+  Python does (`, ` and `: `, `1.0`, `1e-07`, `1e+16`), the template's `tojson`.
+- Checked against HF: 68 more renderings (17 tool conversations × 4 option sets: OpenAI-style and bare
+  functions, every kind of argument value, merged / list / mapping / empty / pre-wrapped results, Python
+  float formatting) and 34 parses (17 replies, with and without the tools' schemas: casts, multi-line values,
+  a `</parameter>` inside a value, repeated keys, unknown tools, a call cut off) are identical
+  (`tests/data/lfm3-chat.json`).
+- `pim-serve`: tool calls come back as `tool_calls` with `call_<hex>` ids and finish reason `tool_calls`;
+  content is null when the reply is only calls. Streamed, text passes through at once except what could be
+  the start of `<tool_call>` (`ToolCallStream`), and each call is sent complete in one delta with its
+  `index`, as Local Office's agent loop accumulates them. `tool_choice: "none"` leaves the tools out;
+  `"required"` and named functions are not enforced (logged). OpenAI media parts (`image_url`, `input_audio`,
+  `file`) are still refused, as are tool search results (`tool_reference`, `additional_tools`).
+- Checked with the `openai` Python client running an agent loop (weather + add tools, call, results,
+  answer), plain and streamed, thinking on and off, on the Mac and on pi2: both calls in one turn with typed
+  arguments (`"days": 3`, `"a": 17.5`), the same replies streamed and not, 11.7–11.9 tok/s on pi2; the turn
+  after the results reuses 202 of 242 prompt tokens (thinking off) and 287 of 326 (on, back to the
+  checkpoint). Tests also pass under ASan + UBSan on pi4.
 
 ## Milestone 7: several Pis
 

@@ -1,5 +1,6 @@
 #include "json.hpp"
 
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,20 @@ Value Value::number(double n) {
     v.type_ = Type::Number;
     v.number_ = n;
     return v;
+}
+
+Value Value::integer(int64_t n) { return integer(std::to_string(n)); }
+
+Value Value::integer(std::string digits) {
+    Value v = number(std::strtod(digits.c_str(), nullptr));
+    v.integer_ = true;
+    v.string_ = digits == "-0" ? "0" : std::move(digits); // Python's int("-0") is 0
+    return v;
+}
+
+const std::string &Value::integerText() const {
+    if (!isInteger()) throw Error("json: not an integer literal");
+    return string_;
 }
 
 Value Value::string(std::string s) {
@@ -168,7 +183,7 @@ private:
         if (c == '{') return object(depth);
         if (c == '[') return array(depth);
         if (c == '"') return Value::string(string());
-        if (c == '-' || (c >= '0' && c <= '9')) return Value::number(number());
+        if (c == '-' || (c >= '0' && c <= '9')) return number();
         if (literal("true")) return Value::boolean(true);
         if (literal("false")) return Value::boolean(false);
         if (literal("null")) return Value();
@@ -222,8 +237,9 @@ private:
 
     bool digit() const { return pos_ < text_.size() && text_[pos_] >= '0' && text_[pos_] <= '9'; }
 
-    double number() {
+    Value number() {
         const size_t start = pos_;
+        bool integer = true;
         if (text_[pos_] == '-') pos_++;
         if (!digit()) fail("invalid number");
         if (text_[pos_] == '0') {
@@ -233,18 +249,21 @@ private:
             while (digit()) pos_++;
         }
         if (pos_ < text_.size() && text_[pos_] == '.') {
+            integer = false;
             pos_++;
             if (!digit()) fail("invalid number");
             while (digit()) pos_++;
         }
         if (pos_ < text_.size() && (text_[pos_] == 'e' || text_[pos_] == 'E')) {
+            integer = false;
             pos_++;
             if (pos_ < text_.size() && (text_[pos_] == '+' || text_[pos_] == '-')) pos_++;
             if (!digit()) fail("invalid number");
             while (digit()) pos_++;
         }
-        const std::string token(text_.substr(start, pos_ - start));
-        return std::strtod(token.c_str(), nullptr);
+        std::string token(text_.substr(start, pos_ - start));
+        if (integer) return Value::integer(std::move(token));
+        return Value::number(std::strtod(token.c_str(), nullptr));
     }
 
     uint32_t hex4() {
@@ -440,6 +459,52 @@ std::string serialize(const Value &v) {
     std::string out;
     write(v, out);
     return out;
+}
+
+std::string pythonNumber(const Value &v, bool json) {
+    if (v.isInteger()) return v.integerText();
+    const double d = v.asNumber();
+    if (std::isnan(d)) return json ? "NaN" : "nan";
+    if (std::isinf(d)) return std::string(d < 0 ? "-" : "") + (json ? "Infinity" : "inf");
+    // Python's repr: the shortest digits that read back the same, positional for exponents -4..15
+    char buf[64];
+    const auto r = std::to_chars(buf, buf + sizeof buf, d, std::chars_format::scientific);
+    const std::string_view sci(buf, size_t(r.ptr - buf)); // "-1.2345e+06"
+    const size_t e = sci.find('e');
+    std::string_view mantissa = sci.substr(0, e);
+    const bool negative = mantissa[0] == '-';
+    if (negative) mantissa.remove_prefix(1);
+    std::string digits(1, mantissa[0]);
+    if (mantissa.size() > 2) digits += mantissa.substr(2);
+    const int exp = std::atoi(std::string(sci.substr(e + 1)).c_str());
+    std::string out = negative ? "-" : "";
+    if (exp >= 16 || exp < -4) {
+        out += digits.substr(0, 1);
+        if (digits.size() > 1) out += "." + digits.substr(1);
+        char tail[16];
+        std::snprintf(tail, sizeof tail, "e%c%02d", exp < 0 ? '-' : '+', exp < 0 ? -exp : exp);
+        return out + tail;
+    }
+    if (exp < 0) return out + "0." + std::string(size_t(-exp - 1), '0') + digits;
+    if (digits.size() <= size_t(exp) + 1) return out + digits + std::string(size_t(exp) + 1 - digits.size(), '0') + ".0";
+    return out + digits.substr(0, size_t(exp) + 1) + "." + digits.substr(size_t(exp) + 1);
+}
+
+std::string dumpsPython(const Value &v) {
+    switch (v.type()) {
+    case Value::Type::Number: return pythonNumber(v, true);
+    case Value::Type::Array: {
+        std::string out = "[";
+        for (const Value &e : v.asArray()) out += (out.size() > 1 ? ", " : "") + dumpsPython(e);
+        return out + "]";
+    }
+    case Value::Type::Object: {
+        std::string out = "{";
+        for (const auto &[key, e] : v.asObject()) out += (out.size() > 1 ? ", " : "") + quote(key) + ": " + dumpsPython(e);
+        return out + "}";
+    }
+    default: return serialize(v);
+    }
 }
 
 } // namespace pi::json

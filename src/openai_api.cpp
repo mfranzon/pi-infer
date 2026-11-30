@@ -91,7 +91,20 @@ ChatRequest parseChatRequest(const Value &body) {
                 }
         }
     }
-    for (const char *key : {"tools", "tool_choice", "stop", "logprobs", "functions"})
+    if (const Value *tools = field(body, "tools")) {
+        if (!tools->isArray()) throw BadRequest("tools must be an array");
+        for (const Value &t : tools->asArray()) {
+            const Value *fn = t.isObject() ? t.find("function") : nullptr;
+            if (!fn || !fn->isObject() || !fn->find("name") || !(*fn)["name"].isString())
+                throw BadRequest("every tool needs a function with a name");
+        }
+        r.options.tools = tools->asArray();
+    }
+    if (const Value *choice = field(body, "tool_choice")) {
+        if (choice->isString() && choice->asString() == "none") r.options.tools.clear();
+        else if (!(choice->isString() && choice->asString() == "auto")) r.ignored.push_back("tool_choice");
+    }
+    for (const char *key : {"stop", "logprobs", "functions", "parallel_tool_calls"})
         if (field(body, key)) r.ignored.push_back(key);
     return r;
 }
@@ -106,8 +119,25 @@ SamplingParams samplingFor(const ChatRequest &r, const SamplingParams &defaults,
     return p;
 }
 
-std::string finishReason(ChatSession::Stats::Finish finish) {
-    return finish == ChatSession::Stats::Finish::Stop ? "stop" : "length";
+std::string finishReason(ChatSession::Stats::Finish finish, bool toolCalls) {
+    if (finish != ChatSession::Stats::Finish::Stop) return "length";
+    return toolCalls ? "tool_calls" : "stop";
+}
+
+namespace {
+
+Value toolCallJson(const ToolCall &call) {
+    return Value::object({{"id", Value::string(call.id)}, {"type", Value::string("function")},
+        {"function", Value::object({{"name", Value::string(call.name)},
+                         {"arguments", Value::string(json::dumpsPython(call.arguments.isNull() ? Value::object({}) : call.arguments))}})}});
+}
+
+} // namespace
+
+Value toolCallDelta(size_t index, const ToolCall &call) {
+    Value::Object c = toolCallJson(call).asObject();
+    c.insert(c.begin(), {"index", Value::number(double(index))});
+    return Value::object({{"tool_calls", Value::array({Value::object(std::move(c))})}});
 }
 
 Value usage(const ChatSession::Stats &s) {
@@ -119,12 +149,19 @@ Value usage(const ChatSession::Stats &s) {
 
 Value completion(const std::string &id, int64_t created, const std::string &model, const AssistantReply &reply,
     const ChatSession::Stats &stats) {
-    Value::Object message = {{"role", Value::string("assistant")}, {"content", Value::string(reply.content)}};
+    const bool calls = !reply.toolCalls.empty();
+    Value::Object message = {{"role", Value::string("assistant")},
+        {"content", calls && reply.content.empty() ? Value() : Value::string(reply.content)}};
     if (reply.thinking && !reply.thinking->empty()) message.emplace_back("reasoning_content", Value::string(*reply.thinking));
+    if (calls) {
+        Value::Array list;
+        for (const ToolCall &c : reply.toolCalls) list.push_back(toolCallJson(c));
+        message.emplace_back("tool_calls", Value::array(std::move(list)));
+    }
     return Value::object({{"id", Value::string(id)}, {"object", Value::string("chat.completion")},
         {"created", Value::number(double(created))}, {"model", Value::string(model)},
         {"choices", Value::array({Value::object({{"index", Value::number(0)}, {"message", Value::object(std::move(message))},
-                        {"finish_reason", Value::string(finishReason(stats.finish))}})})},
+                        {"finish_reason", Value::string(finishReason(stats.finish, calls))}})})},
         {"usage", usage(stats)}});
 }
 

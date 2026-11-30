@@ -18,8 +18,11 @@
 // temperature, top_p, top_k, repetition_penalty, seed (absent: the model's generation_config.json);
 // thinking off with reasoning_effort "none", chat_template_kwargs.enable_thinking false or a top-level
 // enable_thinking false. response_format (json_object / json_schema) is asked for in words at the end of
-// the last user message: the reply is not constrained. Ignored: model, n (1), stop, tools and tool_choice
-// (the model answers in text; turns with tool calls or tool results are refused), and any other field.
+// the last user message: the reply is not constrained. Tools: rendered into the system prompt as LFM3's
+// template does, and the reply's <tool_call> regions come back as tool_calls (finish_reason "tool_calls"),
+// arguments cast by the tool's schema as HF parse_response does; tool_choice "none" leaves the tools out,
+// "required" or a named function are not enforced. Ignored: model, n (1), stop, parallel_tool_calls, and
+// any other field.
 namespace pi::openai {
 
 struct BadRequest : std::runtime_error {
@@ -34,6 +37,7 @@ struct ChatRequest {
     std::optional<float> temperature, topP, repetitionPenalty;
     std::optional<int> topK;
     std::optional<uint64_t> seed;
+    bool tools() const { return !options.tools.empty(); } // parse tool calls out of the reply
     std::vector<std::string> ignored; // fields that were present but not acted on, for the log
 };
 
@@ -42,10 +46,13 @@ ChatRequest parseChatRequest(const json::Value &body); // throws BadRequest
 // The request's sampling over the model's defaults; `seed` when the request has none.
 SamplingParams samplingFor(const ChatRequest &request, const SamplingParams &defaults, uint64_t seed);
 
-std::string finishReason(ChatSession::Stats::Finish finish); // "stop" / "length"
+std::string finishReason(ChatSession::Stats::Finish finish, bool toolCalls = false); // "stop" / "length" / "tool_calls"
 
+// A reply's tool calls need ids (callId) set. content is null when it is empty and there are calls.
 json::Value completion(const std::string &id, int64_t created, const std::string &model, const AssistantReply &reply,
     const ChatSession::Stats &stats);
+// A streamed call, complete in one delta: {"tool_calls": [{"index", "id", "type", "function": {"name", "arguments"}}]}
+json::Value toolCallDelta(size_t index, const ToolCall &call);
 // One server-sent event: "data: {chunk}\n\n". delta: {"role"}, {"content"} or {"reasoning_content"}.
 std::string chunkEvent(const std::string &id, int64_t created, const std::string &model, const json::Value &delta,
     const char *finishReason);

@@ -94,7 +94,7 @@ int main(int argc, char **argv) {
         std::signal(SIGINT, onInterrupt);
 
         std::vector<ChatMessage> messages;
-        if (system) messages.push_back({"system", *system, std::nullopt, true});
+        if (system) messages.push_back({"system", *system});
         std::string input;
         while (readInput(input, color)) {
             if (input.empty()) continue;
@@ -114,7 +114,7 @@ int main(int argc, char **argv) {
                 std::printf("(thinking %s)\n", think ? "on" : "off");
                 continue;
             }
-            messages.push_back({"user", input, std::nullopt, true});
+            messages.push_back({"user", input});
 
             ChatOptions options;
             options.enableThinking = think;
@@ -142,7 +142,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             generating = 0;
-            ChatMessage answer{"assistant", reply.content, reply.thinking, true};
+            ChatMessage answer("assistant", reply.content, reply.thinking);
             messages.push_back(answer);
             const char *why = stats.finish == ChatSession::Stats::Finish::Cancelled ? ", stopped"
                 : stats.finish == ChatSession::Stats::Finish::Length                ? ", cut at the limit"

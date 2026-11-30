@@ -59,3 +59,20 @@ TEST(json_serialize) {
     CHECK(pi::json::quote("ok\xff\xc3") == "\"ok\\ufffd\\ufffd\""); // invalid and truncated UTF-8
     CHECK(pi::json::quote("\xed\xa0\x80") == "\"\\ufffd\\ufffd\\ufffd\""); // a surrogate is not UTF-8
 }
+
+// As Python's json.dumps writes them (HF templates' tojson)
+TEST(json_dumps_python) {
+    using pi::json::dumpsPython;
+    CHECK(dumpsPython(parse(R"({"a":[1,2.0,-0.0,"\u00e9\n"],"b":{},"c":null,"d":true})")) ==
+        "{\"a\": [1, 2.0, -0.0, \"\xC3\xA9\\n\"], \"b\": {}, \"c\": null, \"d\": true}");
+    const char *numbers[][2] = {{"0.1", "0.1"}, {"1e-7", "1e-07"}, {"1e16", "1e+16"}, {"1E15", "1000000000000000.0"},
+        {"0.0001", "0.0001"}, {"0.00001", "1e-05"}, {"123456789.125", "123456789.125"}, {"2.5e20", "2.5e+20"},
+        {"-1.5e-300", "-1.5e-300"}, {"12345678901234567890123", "12345678901234567890123"}, {"-0", "0"}, {"1e999", "Infinity"},
+        {"0.30000000000000004", "0.30000000000000004"}, {"5e-324", "5e-324"}, {"1.7976931348623157e308", "1.7976931348623157e+308"}};
+    for (const auto &[in, out] : numbers) {
+        if (dumpsPython(parse(in)) != out) std::fprintf(stderr, "%s -> %s, want %s\n", in, dumpsPython(parse(in)).c_str(), out);
+        CHECK(dumpsPython(parse(in)) == out);
+    }
+    CHECK(pi::json::pythonNumber(parse("1e999")) == "inf");
+    CHECK(parse("3").isInteger() && !parse("3.0").isInteger() && !parse("3e0").isInteger());
+}

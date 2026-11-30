@@ -23,6 +23,8 @@ public:
     Value() = default;
     static Value boolean(bool b);
     static Value number(double n);
+    static Value integer(int64_t n);         // a number that Python would read as an int
+    static Value integer(std::string digits); // the same from its text ("-12"), exact beyond 2^53
     static Value string(std::string s);
     static Value array(Array a);
     static Value object(Object o);
@@ -31,6 +33,9 @@ public:
     bool isNull() const { return type_ == Type::Null; }
     bool isBool() const { return type_ == Type::Bool; }
     bool isNumber() const { return type_ == Type::Number; }
+    // Written without a fraction or exponent ("3", not "3.0" or "3e0"): Python's json reads it as an int.
+    bool isInteger() const { return type_ == Type::Number && integer_; }
+    const std::string &integerText() const; // an integer's digits as written
     bool isString() const { return type_ == Type::String; }
     bool isArray() const { return type_ == Type::Array; }
     bool isObject() const { return type_ == Type::Object; }
@@ -50,9 +55,9 @@ public:
 
 private:
     Type type_ = Type::Null;
-    bool bool_ = false;
+    bool bool_ = false, integer_ = false;
     double number_ = 0.0;
-    std::string string_;
+    std::string string_; // also an integer's digits
     Array array_;
     Object object_;
 };
@@ -62,5 +67,11 @@ Value parse(std::string_view text);
 // Compact JSON. Strings are written as UTF-8; bytes that are not valid UTF-8 become U+FFFD.
 std::string serialize(const Value &value);
 std::string quote(std::string_view text); // a JSON string literal
+
+// As Python's json.dumps(value, ensure_ascii=False) writes it (HF chat templates' tojson): ", " and ": "
+// between items, integers as written, other numbers as Python's float repr ("1.0", "1e-07", "Infinity").
+std::string dumpsPython(const Value &value);
+// A number as Python's str() writes it (a Jinja "{{ v }}"): as dumpsPython, but "inf" / "nan".
+std::string pythonNumber(const Value &number, bool json = false);
 
 } // namespace pi::json

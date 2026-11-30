@@ -87,9 +87,9 @@ The fast engine (`src/lfm3_engine.hpp`): q4 / q8 matrices through the kernels, f
 is prefilled in batches (compute-bound, 4 threads), the answer decoded a token at a time (memory-bound, 3
 threads). On a Pi 5: ~85 tok/s prompt, ~11.7 tok/s answer.
 
-`--chat` renders LFM3's chat format (`src/chat.hpp`, written by hand from `chat_template.jinja`). The sampler
-and the chat format are checked against transformers (`tests/data/sampler.json`, `tests/data/lfm3-chat.json`);
-regenerating:
+`--chat` renders LFM3's chat format (`src/chat.hpp`, written by hand from `chat_template.jinja`). The sampler,
+the chat format (tools and tool turns included) and the parsing of replies into tool calls are checked against
+transformers (`tests/data/sampler.json`, `tests/data/lfm3-chat.json`); regenerating:
 
 ```sh
 uv run --with torch --with "transformers==5.20.1" python -I tools/gen-sampler-fixtures.py > tests/data/sampler.json
@@ -111,7 +111,9 @@ curl -s localhost:9990/v1/chat/completions -d '{"messages": [{"role": "user", "c
 OpenAI chat completions (`src/openai_api.hpp` lists what is read and what is ignored): plain or streamed, thinking
 in `reasoning_content` (`--think-inline` for `<think>` in the content), `reasoning_effort: "none"` or
 `chat_template_kwargs.enable_thinking: false` to switch it off. One request at a time; a request that extends the
-previous conversation only prefills what is new. No tools yet.
+previous conversation only prefills what is new. Tools: `tools` go into the system prompt as LFM3's template
+writes them, and the reply's calls come back as `tool_calls` (one complete call per chunk when streamed, by
+`index`), arguments typed by each tool's schema; send the results back as `tool` messages.
 
 ## Machine limits
 

@@ -59,6 +59,12 @@ struct Server {
     uint64_t requests = 0;
     std::mt19937_64 seeds{std::random_device{}()};
 
+    std::string callId() {
+        char buf[32];
+        std::snprintf(buf, sizeof buf, "call_%016llx", static_cast<unsigned long long>(seeds()));
+        return buf;
+    }
+
     void handle(http::Connection &c, const http::Request &req) {
         if (req.method == "OPTIONS") {
             http::Response r;
@@ -114,46 +120,64 @@ struct Server {
         std::string ignored;
         for (const std::string &f : request.ignored) ignored += (ignored.empty() ? " (ignored: " : ", ") + f;
         if (!ignored.empty()) ignored += ")";
-        std::printf("%s %s: %zu messages, %s, thinking %s%s%s\n", now().c_str(), id.c_str(), request.messages.size(),
-            describe(sampling).c_str(), request.options.enableThinking ? "on" : "off", request.stream ? ", streamed" : "",
-            ignored.c_str());
+        std::printf("%s %s: %zu messages, %zu tools, %s, thinking %s%s%s\n", now().c_str(), id.c_str(), request.messages.size(),
+            request.options.tools.size(), describe(sampling).c_str(), request.options.enableThinking ? "on" : "off",
+            request.stream ? ", streamed" : "", ignored.c_str());
         std::fflush(stdout);
 
         ChatSession::Stats stats;
         AssistantReply reply;
         const auto start = std::chrono::steady_clock::now();
         bool streaming = false, clientGone = false;
+        size_t toolCalls = 0;
         try {
             if (!request.stream) {
                 reply = session.reply(request.messages, request.options, sampler, maxTokens,
                     [](std::string_view, bool) { return true; }, &stats);
+                if (request.tools()) {
+                    reply = parseAssistantReply("<think>" + reply.thinking.value_or("") + "</think>" + reply.content, request.options.tools);
+                    for (ToolCall &call : reply.toolCalls) call.id = callId();
+                }
                 if (thinkInline && reply.thinking) reply.content = "<think>" + *reply.thinking + "</think>" + reply.content, reply.thinking.reset();
                 c.send(jsonResponse(200, openai::completion(id, created, modelId, reply, stats)));
+                toolCalls = reply.toolCalls.size();
             } else {
                 std::vector<std::pair<std::string, std::string>> headers = kCors;
                 headers.emplace_back("Cache-Control", "no-cache");
                 streaming = true;
                 if (!c.beginStream(200, "text/event-stream; charset=utf-8", headers)) return;
-                clientGone = !c.write(openai::chunkEvent(id, created, modelId,
-                    json::Value::object({{"role", json::Value::string("assistant")}, {"content", json::Value::string("")}}), nullptr));
+                const auto send = [&](const json::Value &delta) {
+                    if (!clientGone) clientGone = !c.write(openai::chunkEvent(id, created, modelId, delta, nullptr));
+                };
+                send(json::Value::object({{"role", json::Value::string("assistant")}, {"content", json::Value::string("")}}));
+                ToolCallStream calls(request.options.tools);
+                const auto sendAnswer = [&](const std::vector<ToolCallStream::Event> &events) {
+                    for (const ToolCallStream::Event &e : events) {
+                        if (!e.call) {
+                            send(json::Value::object({{"content", json::Value::string(e.text)}}));
+                            continue;
+                        }
+                        ToolCall call = *e.call;
+                        call.id = callId();
+                        send(openai::toolCallDelta(toolCalls++, call));
+                    }
+                };
                 bool inThinking = false;
                 reply = session.reply(request.messages, request.options, sampler, maxTokens, [&](std::string_view text, bool thinking) {
-                    if (clientGone) return false;
-                    std::string piece(text);
-                    const char *key = "content";
-                    if (thinking && !thinkInline) key = "reasoning_content";
-                    else if (thinkInline) {
-                        if (thinking && !inThinking) piece = "<think>" + piece;
-                        if (!thinking && inThinking) piece = "</think>" + piece;
+                    if (thinkInline && thinking != inThinking) {
+                        send(json::Value::object({{"content", json::Value::string(thinking ? "<think>" : "</think>")}}));
                         inThinking = thinking;
                     }
-                    clientGone = !c.write(openai::chunkEvent(id, created, modelId, json::Value::object({{key, json::Value::string(piece)}}), nullptr));
+                    if (thinking) send(json::Value::object({{thinkInline ? "content" : "reasoning_content", json::Value::string(std::string(text))}}));
+                    else if (request.tools()) sendAnswer(calls.feed(text));
+                    else send(json::Value::object({{"content", json::Value::string(std::string(text))}}));
                     return !clientGone;
                 }, &stats);
+                if (thinkInline && inThinking) send(json::Value::object({{"content", json::Value::string("</think>")}}));
+                if (request.tools()) sendAnswer(calls.finish());
                 if (!clientGone) {
-                    std::string tail;
-                    if (thinkInline && inThinking) tail = openai::chunkEvent(id, created, modelId, json::Value::object({{"content", json::Value::string("</think>")}}), nullptr);
-                    tail += openai::chunkEvent(id, created, modelId, json::Value::object({}), openai::finishReason(stats.finish).c_str());
+                    std::string tail = openai::chunkEvent(id, created, modelId, json::Value::object({}),
+                        openai::finishReason(stats.finish, toolCalls > 0).c_str());
                     if (request.includeUsage) tail += openai::usageEvent(id, created, modelId, stats);
                     c.write(tail + "data: [DONE]\n\n");
                 }
@@ -169,7 +193,7 @@ struct Server {
         std::printf("%s %s: %zu prompt tokens (%zu reused, %.1f s), %zu generated at %.1f tok/s, %s%s, %.1f s\n",
             now().c_str(), id.c_str(), stats.promptTokens, stats.reusedTokens, stats.prefillSeconds, stats.generatedTokens,
             stats.generateSeconds > 0 ? double(stats.generatedTokens) / stats.generateSeconds : 0.0,
-            openai::finishReason(stats.finish).c_str(), clientGone ? " (client gone)" : "", since(start));
+            openai::finishReason(stats.finish, toolCalls > 0).c_str(), clientGone ? " (client gone)" : "", since(start));
         std::fflush(stdout);
     }
 };

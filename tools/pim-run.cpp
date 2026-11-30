@@ -68,8 +68,8 @@ int main(int argc, char **argv) {
             if (!chatTemplate || !isKnownChatTemplate(*chatTemplate))
                 std::fprintf(stderr, "warning: the model's chat template is not the one src/chat.hpp implements\n");
             std::vector<ChatMessage> messages;
-            if (system) messages.push_back({"system", *system, std::nullopt, true});
-            messages.push_back({"user", prompt, std::nullopt, true});
+            if (system) messages.push_back({"system", *system});
+            messages.push_back({"user", prompt});
             ChatOptions chatOptions;
             chatOptions.enableThinking = think;
             text = renderChat(messages, chatOptions);
