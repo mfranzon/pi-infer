@@ -55,7 +55,6 @@ HF `tokenizers` itself, so they follow its Unicode version.
 make check-tokenizer        # ~3000 texts against HF output; TOKENIZER=... to point elsewhere
 
 # Regenerating (needs uv):
-uv run --with torch --with "transformers==5.20.1" python -I tools/gen-sampler-fixtures.py > tests/data/sampler.json
 uv run --with tokenizers python -I tools/gen-unicode-tables.py path/to/tokenizer.json > src/unicode_tables.cpp
 uv run --with tokenizers python -I tools/gen-tokenizer-fixtures.py path/to/LFM3-1.7B > tests/data/lfm3-tokenizer.json
 ```
@@ -86,6 +85,9 @@ The fast engine (`src/lfm3_engine.hpp`): q4 / q8 matrices through the kernels, f
 `--greedy`, `--temperature T`, `--top-k K`, `--top-p P`, `--repetition-penalty R`, `--seed S` override it. The prompt
 is prefilled in batches (compute-bound, 4 threads), the answer decoded a token at a time (memory-bound, 3
 threads). On a Pi 5: ~85 tok/s prompt, ~11.7 tok/s answer.
+
+The sampler is checked against transformers' logits processors (`tests/data/sampler.json`); regenerating:
+`uv run --with torch --with "transformers==5.20.1" python -I tools/gen-sampler-fixtures.py > tests/data/sampler.json`
 
 ```sh
 tools/bench.sh pi2          # dllama's benchmark (pi-engine pi/bench.sh) on a Pi: sync, build, run, summary
