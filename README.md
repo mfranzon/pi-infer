@@ -41,6 +41,8 @@ lockstep: KL divergence, top-1 agreement, perplexity):
 
 `kernels:<file.pim>` as a candidate (and `pim-reference --kernels`) runs the quantized products through the
 decode kernels (`src/kernels.hpp`: int8 activations, `sdot` over the packed rows) instead of dequantized weights.
+`engine:<file.pim>` runs the fast engine a token at a time, `prefill:<file.pim>` runs it in batches wherever
+the tokens are known in advance (the text, the chat's prompt).
 
 ## Tokenizer
 
@@ -74,15 +76,23 @@ uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-refer
 ## Running
 
 ```sh
-./build/pim-run models/lfm3-1.7b-q4.pim "Explain how a CPU cache works." --chat    # --tokens N --threads N --context N
+./build/pim-run models/lfm3-1.7b-q4.pim "Explain how a CPU cache works." --chat
+#   --tokens N --threads N (decode) --prefill-threads N --batch N (prompt tokens per pass; 1: one at a time) --context N
 ```
 
-The fast engine (`src/lfm3_engine.hpp`): q4 / q8 matrices through the decode kernels, f16 KV cache, greedy.
+The fast engine (`src/lfm3_engine.hpp`): q4 / q8 matrices through the kernels, f16 KV cache, greedy. The prompt
+is prefilled in batches (compute-bound, 4 threads), the answer decoded a token at a time (memory-bound, 3
+threads). On a Pi 5: ~85 tok/s prompt, ~11.7 tok/s answer.
+
+```sh
+tools/bench.sh pi2          # dllama's benchmark (pi-engine pi/bench.sh) on a Pi: sync, build, run, summary
+```
 
 ## Machine limits
 
 ```sh
 ./build/pim-bench --model models/lfm3-1.7b-bf16.pim     # bandwidth, sdot throughput, thread wake-up; per-token floors
+./build/pim-bench --model models/lfm3-1.7b-q4.pim --products   # only the decode and prefill kernels over the model
 ```
 
 Pi 5 results and what they imply: [docs/PLAN.md](docs/PLAN.md#measured-limits-step-50-pim-bench-on-pi4).
@@ -95,6 +105,7 @@ Next steps and what they are measured against: [docs/PLAN.md](docs/PLAN.md).
 2. ✅ Model file: safetensors → `.pim` converter, mmap loader, byte-exact verify
 3. ✅ Tokenizer: BPE from `tokenizer.json`, encode/decode identical to HF
 4. ✅ Reference forward pass in f32, logits checked against pi-engine and HF transformers
-5. Fast kernels: quantized weights, NEON `sdot`, thread pool; tokens/s on one Pi vs dllama
+5. ✅ Fast kernels: q4 weights, NEON `sdot`, thread pool; one Pi 5: 85 tok/s prompt, 11.6 tok/s answer
+   (dllama q40: 11.0 / 9.6)
 6. Sampling, CLI chat, HTTP API
 7. Multiple Pis, designed from measurements of the 1 GbE links

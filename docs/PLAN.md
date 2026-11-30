@@ -133,13 +133,48 @@ allocated once; the KV cache is reserved but only touched as the sequence grows.
   attention 0.5, the rest 0.7. Spreading SiLU over the pool did not move the end-to-end number. Decode is
   now the products: 80 ms against the 71.4 ms floor.
 
-**5.5 Prefill.** Batched products (a tile of tokens per weight block), where the work is compute-bound. Chunked
-prompts. Target: well above dllama's 11 tok/s.
+**5.5 Prefill.** ✅ Batched products in `src/kernels.hpp` (`matmul`), the engine's forward pass over a batch
+of tokens (`Lfm3Engine::prefill`, `evaluate`), and `pim-run` prefilling the prompt in batches of 64 on 4 threads.
+- **Kernel**: a 4-row weight block is unpacked once (q4 nibbles to int8, 3 instructions per 16 bytes with the
+  ×16 trick) and multiplied with a tile of 8 token vectors while it sits in registers. Loops are blocked so a
+  ~128 KB chunk of weights stays in L2 while every tile sweeps it; without that, 4 threads at 64 tokens lost a
+  third of their speed to activations spilling out of L2. 39 GMAC/s per core (A76 sdot peak 77): each
+  token-block takes 8 sdots plus ~5 more vector instructions (zeroing, convert, two scale multiplies, unpack),
+  and both pipes are busy; the per-block scales of the format set that floor. Tried and dropped: two sdot
+  chains per token, tiles of 4 or 6, an activation layout interleaved per tile, compiler barriers.
+- **Products over the whole model** (`pim-bench --products`, all matrices but the head): 9.7–10 ms per prompt
+  token with 4 threads (~150 GMAC/s, ~100 tok/s ceiling), 12.7 with 3, 38 with 1.
+- **Engine**: one forward pass for 1..batch tokens; decode is the batch of one through the matvec kernels on 3
+  threads, prefill batches through matmul on 4. A batch writes all its keys before attending, so the sliding
+  layers' ring holds window + batch - 1 slots. Batching is checked on a tiny random model
+  (`tests/test_lfm3_engine.cpp`: evaluate / prefill vs decode, the window crossed inside batches; shrinking the
+  ring back to `window` fails it) and on the real one with `pim-quality prefill:` (below).
+- **Speed** (bench prompt as a chat, 348 tokens): **prefill 85 tok/s on pi2** (dllama 11.0, ×7.7), decode
+  11.7 tok/s. Prefill time: products 86%, attention 7%, SiLU 3%, activation quantization 2%. Batches of 32,
+  64 and 128 are within 2%.
+- **pi4 cannot hold 4 cores of sdot**: its supply sags (`get_throttled` 0x50005, under-voltage and throttling
+  *now*, in 20% of samples) and prefill drops to 66 tok/s, the same as 3 threads; with 2 or 3 threads it never
+  throttles. pi2 (0x0 since boot) runs at full speed. The firmware's clock reading still says 2.4 GHz.
+- **Quality** (pi4, `pim-quality` against exact q4): batched prefill is as close as decode token by token.
+  Text: KL 0.00081 (decode 0.00078), top-1 97.7% for both. Chat (605 tokens, the window crossed inside
+  batches): 0.0025 (decode 0.0024), top-1 98.7% / 98.5%. The same int8 rounding noise either way.
 
-**5.6 Engine API.** `prefill(tokens)` / `decode(token) -> logits` over the fast kernels, with the reference
-check, kernel unit tests, and a benchmark that runs `pi/prompt.txt` like `bench.sh` so numbers compare directly.
+**5.6 Engine API and benchmark.** ✅ The API landed with 5.5: `Lfm3Engine::prefill(tokens)` (batches),
+`decode(token) -> logits`, `evaluate(tokens)` (logits at every position, for scoring), `reset()`. Checks:
+kernel unit tests (`tests/test_kernels.cpp`), the tiny-model engine test, and `pim-quality engine:` /
+`prefill:` against the reference. `tools/bench.sh [host]` runs dllama's benchmark the same way
+(`pim-run --steps 600`: raw prompt, 600 positions, no stop at end of turn, dllama's summary format):
+
+| pi2, LFM3-1.7B | Prompt (Evaluation) tok/s | Generation (Prediction) tok/s |
+|---|---|---|
+| dllama, q40, 4 threads | 10.96 | 9.58 |
+| **pi-infer, q4, 4 / 3 threads** | **85.2** | **11.61** |
+
+The prompt is 340 tokens here and 339 in dllama's run (not investigated: one token of tokenization).
 
 Exit: on one Pi, decode and prefill both beat dllama's 9.6 / 11.0 tok/s at equal or better quality than q40.
+✅ **Met**: 11.6 / 85 tok/s (+21%, ×7.8). Weights: fitted q4 scales are ~4% better in KL than q40's (5.1);
+activations: int8 per block of 32, as dllama's q80, adding ~0.002 nats on the chat (5.3–5.5).
 
 ## Milestone 6: usable
 
@@ -161,6 +196,7 @@ Designed from measurements, not from dllama's choices:
 3. Build the smallest version that the model says wins, measure, iterate.
 
 Constraint: pi1 browns out under load on its shared charger; plan for 3 nodes until it has its own supply.
+pi4 throttles on under-voltage with 4 cores of sdot (prefill), not with decode's 3 threads.
 
 ## Open questions
 
@@ -169,4 +205,8 @@ Constraint: pi1 browns out under load on its shared charger; plan for 3 nodes un
 - q4 loses ~0.2 nats of KL on a chat. Same-bytes ways to cut it: scales weighted by activation statistics
   (llama.cpp's imatrix idea), or q8 for the few most sensitive matrices (measure per-tensor sensitivity first).
   An offset per block (q4_1) costs 11% more bytes, so 11% of decode speed.
+- The pool has 4 threads for prefill; the 4th spinning through decode steps it skips costs ~1% of decode
+  (11.65 vs 11.8 tok/s on pi2). Workers outside a step's thread count could sleep instead.
+- Prefill attention is 7% at 350 tokens and grows with the context: batch the scores (q·K for a tile of
+  tokens) once long prompts matter.
 - Chat template: a small Jinja subset, or LFM3's format written by hand and verified against HF?

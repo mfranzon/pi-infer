@@ -89,3 +89,48 @@ TEST(kernels_fused_products) {
         CHECK(ya == ea && yb == eb);
     }
 }
+
+// The batched kernels against the same scalar arithmetic, for every tile remainder and several threads.
+static void checkMatmul(DType t, size_t rows, size_t cols) {
+    const std::vector<float> w = randomVector(rows * cols, 0.02f, 11);
+    std::vector<uint8_t> packed(quantizedBytes(t, rows, cols));
+    quantizeMatrix(w.data(), rows, cols, t, packed.data());
+    std::vector<float> dequantized(rows * cols);
+    for (size_t g = 0; g < rows / kQuantRows; g++)
+        dequantizeRowGroup(packed.data(), t, cols, g, dequantized.data() + g * kQuantRows * cols);
+    const Matrix m{packed.data(), t, rows, cols};
+    for (size_t count : {1, 2, 3, 4, 5, 7, 8, 9, 13, 16, 21}) {
+        const std::vector<float> x = randomVector(count * cols, 1.0f, uint32_t(20 + count));
+        QuantizedActivations q;
+        ThreadPool pool(3);
+        quantizeActivations(pool, x, count, q);
+        CHECK(q.count == count && q.size == cols);
+        // each vector quantized as on its own
+        for (size_t v = 0; v < count; v++) {
+            QuantizedActivations single;
+            quantizeActivations(std::span(x).subspan(v * cols, cols), single);
+            CHECK(std::equal(single.q.begin(), single.q.end(), q.q.begin() + v * cols));
+            CHECK(std::equal(single.scale.begin(), single.scale.end(), q.scale.begin() + v * (cols / 32)));
+            CHECK(std::equal(single.sum.begin(), single.sum.end(), q.sum.begin() + v * (cols / 32)));
+        }
+        std::vector<float> y(count * rows, NAN), y2(count * rows, NAN);
+        matmulRowGroups(m, q, 0, rows / kQuantRows, y.data(), rows);
+        const Product p{&m, y2.data()};
+        matmul(pool, std::span(&p, 1), q, 2);
+        CHECK(y == y2);
+        for (size_t v = 0; v < count; v++)
+            for (size_t r = 0; r < rows; r++) {
+                double expected = 0, magnitude = 0;
+                for (size_t c = 0; c < cols; c++) {
+                    const double term =
+                        double(dequantized[r * cols + c]) * q.q[v * cols + c] * q.scale[v * (cols / 32) + c / 32];
+                    expected += term;
+                    magnitude += std::fabs(term);
+                }
+                CHECK(std::fabs(y[v * rows + r] - expected) <= 1e-5 * magnitude + 1e-7);
+            }
+    }
+}
+
+TEST(kernels_matmul_q4) { checkMatmul(DType::Q4, 12, 256); }
+TEST(kernels_matmul_q8) { checkMatmul(DType::Q8, 12, 256); }

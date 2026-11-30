@@ -32,9 +32,13 @@ public:
     }
 
     // fn(begin, end) over [0, n), one contiguous range per thread (possibly empty), boundaries rounded
-    // to multiples of `align`.
-    template <typename F> void parallelFor(size_t n, size_t align, F &&fn) {
+    // to multiples of `align`. `active` > 0 uses only the first `active` threads.
+    template <typename F> void parallelFor(size_t n, size_t align, F &&fn, int active = 0) {
         run([&](int thread, int threads) {
+            if (active > 0 && active < threads) {
+                if (thread >= active) return;
+                threads = active;
+            }
             const size_t units = (n + align - 1) / align;
             const size_t begin = std::min(n, units * thread / threads * align);
             const size_t end = std::min(n, units * (thread + 1) / threads * align);

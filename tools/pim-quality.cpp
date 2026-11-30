@@ -2,7 +2,9 @@
 //
 // A model written kernels:<file.pim> runs its quantized products through the decode kernels (int8
 // activations) instead of dequantized f32 weights; engine:<file.pim> runs the fast engine
-// (src/lfm3_engine.hpp) instead of the reference.
+// (src/lfm3_engine.hpp) instead of the reference, a token at a time; prefill:<file.pim> runs the engine in
+// batches (Lfm3Engine::evaluate) wherever the next tokens are already known: all of a text, and the prompt
+// of a chat (the answer is generated a token at a time, so it is fed that way, after the batched prompt).
 // How much a model file's weight format changes the model's predictions: the reference forward pass
 // (src/lfm3.hpp) runs the reference and every candidate in lockstep over the same tokens, and compares
 // their next-token distributions at every position:
@@ -50,12 +52,31 @@ struct Model {
     std::unique_ptr<ModelFile> file;
     std::unique_ptr<Lfm3Reference> reference;
     std::unique_ptr<Lfm3Engine> engine;
+    bool batched = false;
+    std::vector<float> pending; // batched: logits of positions [next, next + pending / vocab)
+    size_t next = 0;
 
-    void reset() { reference ? reference->reset() : engine->reset(); }
-    std::vector<float> forward(int32_t token) {
-        if (reference) return reference->forward(token);
-        const std::span<const float> logits = engine->decode(token);
-        return {logits.begin(), logits.end()};
+    void reset() {
+        reference ? reference->reset() : engine->reset();
+        pending.clear(), next = 0;
+    }
+    // The logits after tokens[i]; called for i = 0, 1, 2... with tokens[0..i] known.
+    std::vector<float> forward(const std::vector<int32_t> &tokens, size_t i) {
+        if (reference) return reference->forward(tokens[i]);
+        if (!batched) {
+            const std::span<const float> logits = engine->decode(tokens[i]);
+            return {logits.begin(), logits.end()};
+        }
+        const size_t vocab = size_t(engine->config().vocabSize);
+        if (pending.empty()) {
+            const size_t n = std::min(tokens.size() - i, size_t(Lfm3Engine::Options{}.batch));
+            const std::span<const float> logits = engine->evaluate(std::span(tokens).subspan(i, n));
+            pending.assign(logits.begin(), logits.end());
+            next = i;
+        }
+        std::vector<float> out(pending.begin() + (i - next) * vocab, pending.begin() + (i - next + 1) * vocab);
+        if ((i - next + 1) * vocab == pending.size()) pending.clear();
+        return out;
     }
 };
 
@@ -76,7 +97,7 @@ std::vector<Stats> run(std::vector<Model> &models, std::vector<int32_t> tokens, 
         std::vector<std::vector<double>> logp;
         size_t refTop = 0;
         for (size_t k = 0; k < models.size(); k++) {
-            const std::vector<float> logits = models[k].forward(tokens[i]);
+            const std::vector<float> logits = models[k].forward(tokens, i);
             const size_t top = argmax(logits);
             if (k == 0) refTop = top;
             logp.push_back(logSoftmax(logits));
@@ -119,9 +140,14 @@ int main(int argc, char **argv) {
         std::vector<Model> models;
         for (const std::string &p : paths) {
             const bool kernels = p.rfind("kernels:", 0) == 0, engine = p.rfind("engine:", 0) == 0;
-            Model m{p, std::make_unique<ModelFile>(kernels ? p.substr(8) : engine ? p.substr(7) : p), nullptr, nullptr};
-            if (engine) {
-                m.engine = std::make_unique<Lfm3Engine>(*m.file, Lfm3Engine::Options{4096, 3});
+            const bool batched = p.rfind("prefill:", 0) == 0;
+            const size_t prefix = kernels ? 8 : engine ? 7 : batched ? 8 : 0;
+            Model m;
+            m.path = p, m.file = std::make_unique<ModelFile>(p.substr(prefix)), m.batched = batched;
+            if (engine || batched) {
+                Lfm3Engine::Options options;
+                options.maxContext = 4096;
+                m.engine = std::make_unique<Lfm3Engine>(*m.file, options);
             } else {
                 m.reference = std::make_unique<Lfm3Reference>(*m.file);
                 m.reference->useKernels = kernels;

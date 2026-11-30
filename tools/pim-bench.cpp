@@ -1,4 +1,4 @@
-// pim-bench [--model <model.pim>] [--mb N] [--threads N]
+// pim-bench [--model <model.pim>] [--mb N] [--threads N] [--products]
 //
 // The machine's limits, measured (docs/PLAN.md step 5.0):
 //   - streaming read bandwidth over a buffer much larger than the caches, 1..N threads, for three kernels:
@@ -8,7 +8,9 @@
 // With --model it turns the bandwidth into a per-token floor for each weight format: every matrix,
 // tied head included, is read once per decoded token. If the model's matrices are quantized, it then
 // times the decode kernels over all of them, as one token would: each matrix its own parallel step, and
-// all of them in a single step (what fusing products could gain at most).
+// all of them in a single step (what fusing products could gain at most); then the prefill kernels over
+// every matrix but the head (prefill needs the logits of the last token only), for batches of tokens.
+// --products skips the machine measurements and runs only the model's kernels.
 
 #include "kernels.hpp"
 #include "model_file.hpp"
@@ -226,19 +228,67 @@ static void decodeProducts(const ModelFile &model, int threads, int tokens) {
         double(bytes) / single / 1e9, 1 / single);
 }
 
+// ms per prompt token for the products of every quantized matrix but the head, `count` tokens per batch.
+static void prefillProducts(const ModelFile &model, int threads, size_t count, int repeats) {
+    std::vector<Matrix> matrices;
+    double macs = 0;
+    for (const TensorInfo &t : model.tensors())
+        if (isQuantized(t.dtype) && t.name != "model.embed_tokens.weight") {
+            matrices.push_back({model.data(t), t.dtype, t.shape[0], t.shape[1]});
+            macs += double(t.shape[0]) * double(t.shape[1]);
+        }
+    if (matrices.empty()) return;
+    ThreadPool pool(threads);
+    std::map<size_t, QuantizedActivations> inputs;
+    for (const Matrix &m : matrices) {
+        if (inputs.count(m.cols)) continue;
+        std::vector<float> x(count * m.cols);
+        for (size_t i = 0; i < x.size(); i++) x[i] = float(int(i * 2654435761u % 2001) - 1000) / 1000.0f;
+        quantizeActivations(pool, x, count, inputs[m.cols]);
+    }
+    std::vector<std::vector<float>> outputs;
+    for (const Matrix &m : matrices) outputs.emplace_back(count * m.rows);
+    double best = 1e9;
+    for (int r = 0; r < repeats; r++) {
+        const auto start = Clock::now();
+        for (size_t i = 0; i < matrices.size(); i++) {
+            const Product p{&matrices[i], outputs[i].data()};
+            matmul(pool, std::span(&p, 1), inputs[matrices[i].cols]);
+        }
+        best = std::min(best, seconds(start));
+    }
+    const double perToken = best / double(count);
+    std::printf("  %d threads, %3zu tokens per batch: %6.2f ms/token  %6.1f tok/s ceiling  %6.1f GMAC/s\n", threads, count,
+        perToken * 1e3, 1 / perToken, macs / perToken / 1e9);
+}
+
 int main(int argc, char **argv) {
     std::string modelPath;
     size_t mb = 512;
     int maxThreads = int(std::max(1u, std::thread::hardware_concurrency()));
+    bool productsOnly = false;
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
         if (arg == "--model" && i + 1 < argc) modelPath = argv[++i];
+        else if (arg == "--products") productsOnly = true;
         else if (arg == "--mb" && i + 1 < argc) mb = std::stoul(argv[++i]);
         else if (arg == "--threads" && i + 1 < argc) maxThreads = std::stoi(argv[++i]);
         else {
-            std::fprintf(stderr, "usage: pim-bench [--model <model.pim>] [--mb N] [--threads N]\n");
+            std::fprintf(stderr, "usage: pim-bench [--model <model.pim>] [--mb N] [--threads N] [--products]\n");
             return 2;
         }
+    }
+    if (productsOnly) {
+        if (modelPath.empty()) {
+            std::fprintf(stderr, "error: --products needs --model\n");
+            return 2;
+        }
+        const ModelFile model(modelPath);
+        for (int t = 1; t <= maxThreads; t++) decodeProducts(model, t, 10);
+        std::printf("\nprefill kernels over every matrix but the head\n");
+        for (int t = 1; t <= maxThreads; t++)
+            for (size_t count : {4, 16, 64, 128}) prefillProducts(model, t, count, 3);
+        return 0;
     }
 
     const size_t bytes = mb << 20;
@@ -296,6 +346,9 @@ int main(int argc, char **argv) {
     if (!modelPath.empty()) {
         const ModelFile model(modelPath);
         for (int t = 1; t <= maxThreads; t++) decodeProducts(model, t, 10);
+        std::printf("\nprefill kernels over every matrix but the head\n");
+        for (int t = 1; t <= maxThreads; t++)
+            for (size_t count : {4, 16, 64, 128}) prefillProducts(model, t, count, 3);
     }
     return sink.load() == 42 ? 3 : 0; // never true; makes the sink observable
 }

@@ -26,17 +26,20 @@ struct Matrix {
     size_t rows = 0, cols = 0;
 };
 
+// `count` vectors of `size` values each, stored one after the other.
 struct QuantizedActivations {
-    size_t size = 0;
-    std::vector<int8_t> q;      // [size]
-    std::vector<float> scale;   // [size / 32]
-    std::vector<int32_t> sum;   // [size / 32], sum of q per block
+    size_t size = 0, count = 0;
+    std::vector<int8_t> q;      // [count, size]
+    std::vector<float> scale;   // [count, size / 32]
+    std::vector<int32_t> sum;   // [count, size / 32], sum of q per block
 };
 
-// x.size() must be a multiple of 32.
+// One vector; x.size() must be a multiple of 32.
 void quantizeActivations(std::span<const float> x, QuantizedActivations &out);
+// `count` vectors [count, x.size() / count], the vectors split across the pool's threads.
+void quantizeActivations(ThreadPool &pool, std::span<const float> x, size_t count, QuantizedActivations &out);
 
-// y[r] for the rows of row groups [groupBegin, groupEnd); w is q4 or q8.
+// y[r] for the rows of row groups [groupBegin, groupEnd); w is q4 or q8. Uses the first vector of x.
 void matvecRowGroups(const Matrix &w, const QuantizedActivations &x, size_t groupBegin, size_t groupEnd, float *y);
 
 // Several products of the same input in one parallel step, the row groups of all of them split evenly
@@ -45,6 +48,15 @@ struct Product {
     const Matrix *w;
     float *y; // [w->rows]
 };
-void matvec(ThreadPool &pool, std::span<const Product> products, const QuantizedActivations &x);
+// `threads` > 0 limits the threads used.
+void matvec(ThreadPool &pool, std::span<const Product> products, const QuantizedActivations &x, int threads = 0);
+
+// Prefill kernels: the same products for all x.count vectors, y[t * ldy + r]. Each 4-row weight block is
+// unpacked once (q4 nibbles to signed int8) and multiplied with a tile of vectors while it sits in
+// registers, so the work is compute-bound instead of memory-bound.
+void matmulRowGroups(const Matrix &w, const QuantizedActivations &x, size_t groupBegin, size_t groupEnd, float *y,
+    size_t ldy);
+// y of each product is [x.count, w->rows]. `threads` > 0 limits the threads used.
+void matmul(ThreadPool &pool, std::span<const Product> products, const QuantizedActivations &x, int threads = 0);
 
 } // namespace pi

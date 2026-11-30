@@ -81,7 +81,7 @@ void rope(float *head, const float *cos, const float *sin, size_t headDim) {
     }
 }
 
-void ropeTables(int pos, const std::vector<float> &invFreq, std::vector<float> &cos, std::vector<float> &sin) {
+void ropeTables(int pos, const std::vector<float> &invFreq, float *cos, float *sin) {
     for (size_t j = 0; j < invFreq.size(); j++) {
         const float angle = static_cast<float>(pos) * invFreq[j]; // HF: float32 product
         cos[j] = invFreq[j] == 0.0f ? 1.0f : std::cos(angle);
@@ -105,11 +105,13 @@ Matrix quantizedMatrix(const ModelFile &model, const std::string &name, size_t r
 } // namespace
 
 Lfm3Engine::Lfm3Engine(const ModelFile &model, Options options)
-    : config_(Lfm3Config::fromJson(model.config())), options_(options), pool_(options.threads) {
+    : config_(Lfm3Config::fromJson(model.config())), options_(options),
+      pool_(std::max(options.threads, options.prefillThreads)) {
     const Lfm3Config &c = config_;
     const size_t d = c.hiddenSize, ff = c.intermediateSize, hd = c.headDim;
     const size_t qDim = size_t(c.numHeads) * hd, kvDim = size_t(c.numKvHeads) * hd;
-    require(options_.maxContext > 0, "maxContext must be positive");
+    require(options_.maxContext > 0 && options_.batch > 0 && options_.threads > 0 && options_.prefillThreads > 0,
+        "maxContext, batch and thread counts must be positive");
     require(d % 32 == 0 && ff % 32 == 0 && qDim % 32 == 0 && hd % 8 == 0, "unsupported dimensions");
 
     embed_ = quantizedMatrix(model, "model.embed_tokens.weight", c.vocabSize, d);
@@ -144,8 +146,9 @@ Lfm3Engine::Lfm3Engine(const ModelFile &model, Options options)
             l.gateProj = loadVector(model, p + "self_attn.gate_proj.weight", size_t(c.numHeads) * d);
             l.qNorm = loadVector(model, p + "self_attn.q_norm.weight", hd);
             l.kNorm = loadVector(model, p + "self_attn.k_norm.weight", hd);
-            l.slots = l.type == Lfm3LayerType::SlidingAttention ? std::min(c.slidingWindow, options_.maxContext)
-                                                               : options_.maxContext;
+            l.slots = l.type == Lfm3LayerType::SlidingAttention
+                ? std::min(c.slidingWindow + options_.batch - 1, options_.maxContext)
+                : options_.maxContext;
             // not value-initialized: pages are only touched as positions are written
             l.keys.reset(new uint16_t[size_t(l.slots) * kvDim]);
             l.values.reset(new uint16_t[size_t(l.slots) * kvDim]);
@@ -153,12 +156,13 @@ Lfm3Engine::Lfm3Engine(const ModelFile &model, Options options)
         layers_.push_back(std::move(l));
     }
 
-    x_.resize(d), h_.resize(d), out_.resize(d), bcx_.resize(3 * d), y_.resize(d);
-    gate_.resize(ff), up_.resize(ff);
-    q_.resize(qDim), k_.resize(kvDim), v_.resize(kvDim), headGate_.resize(c.numHeads), attended_.resize(qDim);
+    const size_t b = options_.batch;
+    x_.resize(b * d), h_.resize(b * d), out_.resize(b * d), bcx_.resize(b * 3 * d), y_.resize(b * d);
+    gate_.resize(b * ff), up_.resize(b * ff);
+    q_.resize(b * qDim), k_.resize(b * kvDim), v_.resize(b * kvDim), attended_.resize(b * qDim);
+    headGate_.resize(b * c.numHeads);
     scores_.resize(size_t(c.numHeads) * options_.maxContext);
-    logits_.resize(c.vocabSize);
-    fullCos_.resize(hd / 2), fullSin_.resize(hd / 2), slidingCos_.resize(hd / 2), slidingSin_.resize(hd / 2);
+    fullCos_.resize(b * hd / 2), fullSin_.resize(b * hd / 2), slidingCos_.resize(b * hd / 2), slidingSin_.resize(b * hd / 2);
     reset();
 }
 
@@ -182,110 +186,168 @@ size_t Lfm3Engine::slidingKvBytes() const {
     return bytes;
 }
 
-void Lfm3Engine::products(std::initializer_list<Product> list, std::span<const float> input) {
-    quantizeActivations(input, quantized_);
-    matvec(pool_, std::span(list.begin(), list.size()), quantized_);
-}
-
-void Lfm3Engine::conv(Layer &l) {
-    const size_t d = config_.hiddenSize, window = config_.convKernel - 1;
-    products({{&l.inProj, bcx_.data()}}, h_);
-    // in_proj output chunks along channels, in this order: B, C, x
-    const float *b = bcx_.data(), *c = bcx_.data() + d, *x = bcx_.data() + 2 * d;
-    float *current = l.convState.data() + (position_ % window) * d; // the oldest input, replaced below
-    for (size_t i = 0; i < d; i += 4) {
-        const float32x4_t bx = vmulq_f32(vld1q_f32(b + i), vld1q_f32(x + i));
-        // the window, oldest first: inputs of positions p - window .. p - 1, then p
-        float32x4_t acc = vmulq_f32(vld1q_f32(l.convWeight.data() + window * d + i), bx);
-        for (size_t t = 0; t < window; t++) {
-            const float *state = l.convState.data() + ((position_ + t) % window) * d;
-            acc = vfmaq_f32(acc, vld1q_f32(l.convWeight.data() + t * d + i), vld1q_f32(state + i));
-        }
-        vst1q_f32(y_.data() + i, vmulq_f32(vld1q_f32(c + i), acc));
-        vst1q_f32(current + i, bx);
+void Lfm3Engine::products(std::initializer_list<Product> list, const float *input, size_t n) {
+    const std::span<const Product> span(list.begin(), list.size());
+    const size_t cols = list.begin()->w->cols;
+    if (n == 1) {
+        quantizeActivations(std::span(input, cols), quantized_);
+        matvec(pool_, span, quantized_, options_.threads);
+    } else {
+        quantizeActivations(pool_, std::span(input, n * cols), n, quantized_);
+        matmul(pool_, span, quantized_, options_.prefillThreads);
     }
-    products({{&l.outProj, out_.data()}}, y_);
 }
 
-void Lfm3Engine::attention(Layer &l) {
+void Lfm3Engine::rmsnorms(float *x, const std::vector<float> &weight, size_t n) {
+    for (size_t t = 0; t < n; t++) rmsnorm(x + t * weight.size(), weight.data(), weight.size(), config_.normEps);
+}
+
+void Lfm3Engine::conv(Layer &l, size_t n) {
+    const size_t d = config_.hiddenSize, window = config_.convKernel - 1;
+    products({{&l.inProj, bcx_.data()}}, h_.data(), n);
+    // token by token: each one's window holds the inputs of the ones before it
+    for (size_t t = 0; t < n; t++) {
+        const size_t pos = size_t(position_) + t;
+        // in_proj output chunks along channels, in this order: B, C, x
+        const float *b = bcx_.data() + t * 3 * d, *c = b + d, *x = b + 2 * d;
+        float *current = l.convState.data() + (pos % window) * d; // the oldest input, replaced below
+        float *y = y_.data() + t * d;
+        for (size_t i = 0; i < d; i += 4) {
+            const float32x4_t bx = vmulq_f32(vld1q_f32(b + i), vld1q_f32(x + i));
+            // the window, oldest first: inputs of positions pos - window .. pos - 1, then pos
+            float32x4_t acc = vmulq_f32(vld1q_f32(l.convWeight.data() + window * d + i), bx);
+            for (size_t k = 0; k < window; k++) {
+                const float *state = l.convState.data() + ((pos + k) % window) * d;
+                acc = vfmaq_f32(acc, vld1q_f32(l.convWeight.data() + k * d + i), vld1q_f32(state + i));
+            }
+            vst1q_f32(y + i, vmulq_f32(vld1q_f32(c + i), acc));
+            vst1q_f32(current + i, bx);
+        }
+    }
+    products({{&l.outProj, out_.data()}}, y_.data(), n);
+}
+
+void Lfm3Engine::attention(Layer &l, size_t n) {
     const Lfm3Config &c = config_;
-    const size_t d = c.hiddenSize, hd = c.headDim, kvDim = size_t(c.numKvHeads) * hd;
+    const size_t d = c.hiddenSize, hd = c.headDim, half = hd / 2;
+    const size_t qDim = size_t(c.numHeads) * hd, kvDim = size_t(c.numKvHeads) * hd;
     const size_t group = c.numHeads / c.numKvHeads;
     const bool sliding = l.type == Lfm3LayerType::SlidingAttention;
     const float *cos = sliding ? slidingCos_.data() : fullCos_.data();
     const float *sin = sliding ? slidingSin_.data() : fullSin_.data();
 
-    products({{&l.qProj, q_.data()}, {&l.kProj, k_.data()}, {&l.vProj, v_.data()}}, h_);
-    for (int head = 0; head < c.numHeads; head++) headGate_[head] = sigmoid(dot(l.gateProj.data() + head * d, h_.data(), d));
-    for (int head = 0; head < c.numHeads; head++) {
-        rmsnorm(q_.data() + head * hd, l.qNorm.data(), hd, c.normEps);
-        rope(q_.data() + head * hd, cos, sin, hd);
-    }
-    for (int head = 0; head < c.numKvHeads; head++) {
-        rmsnorm(k_.data() + head * hd, l.kNorm.data(), hd, c.normEps);
-        rope(k_.data() + head * hd, cos, sin, hd);
-    }
-    require(sliding || position_ < l.slots, "context full (" + std::to_string(l.slots) + " positions)");
-    const size_t slot = size_t(position_ % l.slots);
-    toF16(k_.data(), l.keys.get() + slot * kvDim, kvDim);
-    toF16(v_.data(), l.values.get() + slot * kvDim, kvDim);
-
-    // every filled slot is in the window: the ring holds exactly the last `slots` positions
-    const size_t n = std::min(size_t(position_) + 1, size_t(l.slots));
-    const float scale = 1.0f / std::sqrt(float(hd));
-    pool_.parallelFor(c.numHeads, 1, [&](size_t begin, size_t end) {
-        for (size_t head = begin; head < end; head++) {
-            const size_t kvHead = head / group;
-            const float *qh = q_.data() + head * hd;
-            float *scores = scores_.data() + head * options_.maxContext;
-            float maxScore = -INFINITY;
-            for (size_t t = 0; t < n; t++) {
-                scores[t] = dotF16(qh, l.keys.get() + t * kvDim + kvHead * hd, hd) * scale;
-                maxScore = std::max(maxScore, scores[t]);
-            }
-            float total = 0;
-            for (size_t t = 0; t < n; t++) total += (scores[t] = std::exp(scores[t] - maxScore));
-            float *out = attended_.data() + head * hd;
-            std::fill(out, out + hd, 0.0f);
-            for (size_t t = 0; t < n; t++) axpyF16(out, scores[t], l.values.get() + t * kvDim + kvHead * hd, hd);
-            const float g = headGate_[head] / total;
-            for (size_t j = 0; j < hd; j++) out[j] *= g;
+    products({{&l.qProj, q_.data()}, {&l.kProj, k_.data()}, {&l.vProj, v_.data()}}, h_.data(), n);
+    require(sliding || size_t(position_) + n <= size_t(l.slots), "context full (" + std::to_string(l.slots) + " positions)");
+    // keys and values of the whole batch first: every token attends to the ones before it
+    for (size_t t = 0; t < n; t++) {
+        float *k = k_.data() + t * kvDim;
+        for (int head = 0; head < c.numKvHeads; head++) {
+            rmsnorm(k + head * hd, l.kNorm.data(), hd, c.normEps);
+            rope(k + head * hd, cos + t * half, sin + t * half, hd);
         }
-    });
-    products({{&l.oProj, out_.data()}}, attended_);
+        const size_t slot = (size_t(position_) + t) % size_t(l.slots);
+        toF16(k, l.keys.get() + slot * kvDim, kvDim);
+        toF16(v_.data() + t * kvDim, l.values.get() + slot * kvDim, kvDim);
+    }
+
+    const float scale = 1.0f / std::sqrt(float(hd));
+    pool_.parallelFor(
+        c.numHeads, 1,
+        [&](size_t begin, size_t end) {
+            for (size_t head = begin; head < end; head++) {
+                const size_t kvHead = head / group;
+                float *scores = scores_.data() + head * options_.maxContext;
+                for (size_t t = 0; t < n; t++) {
+                    const size_t pos = size_t(position_) + t;
+                    const float *hIn = h_.data() + t * d;
+                    const float gate = sigmoid(dot(l.gateProj.data() + head * d, hIn, d));
+                    float *qh = q_.data() + t * qDim + head * hd;
+                    rmsnorm(qh, l.qNorm.data(), hd, c.normEps);
+                    rope(qh, cos + t * half, sin + t * half, hd);
+                    // positions first..pos; position p is in slot p % slots
+                    const size_t first = sliding && pos + 1 > size_t(c.slidingWindow) ? pos + 1 - c.slidingWindow : 0;
+                    const size_t count = pos + 1 - first;
+                    float maxScore = -INFINITY;
+                    for (size_t i = 0; i < count; i++) {
+                        const size_t slot = (first + i) % size_t(l.slots);
+                        scores[i] = dotF16(qh, l.keys.get() + slot * kvDim + kvHead * hd, hd) * scale;
+                        maxScore = std::max(maxScore, scores[i]);
+                    }
+                    float total = 0;
+                    for (size_t i = 0; i < count; i++) total += (scores[i] = std::exp(scores[i] - maxScore));
+                    float *out = attended_.data() + t * qDim + head * hd;
+                    std::fill(out, out + hd, 0.0f);
+                    for (size_t i = 0; i < count; i++) {
+                        const size_t slot = (first + i) % size_t(l.slots);
+                        axpyF16(out, scores[i], l.values.get() + slot * kvDim + kvHead * hd, hd);
+                    }
+                    const float g = gate / total;
+                    for (size_t j = 0; j < hd; j++) out[j] *= g;
+                }
+            }
+        },
+        threadsFor(n));
+    products({{&l.oProj, out_.data()}}, attended_.data(), n);
+}
+
+std::span<const float> Lfm3Engine::forward(std::span<const int32_t> tokens, Logits logits) {
+    const Lfm3Config &c = config_;
+    const size_t n = tokens.size(), d = c.hiddenSize, ff = c.intermediateSize, half = c.headDim / 2;
+    require(n > 0 && n <= size_t(options_.batch), "batch of " + std::to_string(n) + " tokens");
+    for (size_t t = 0; t < n; t++) {
+        require(tokens[t] >= 0 && tokens[t] < c.vocabSize, "token id " + std::to_string(tokens[t]) + " out of range");
+        dequantizeRow(embed_.data, embed_.dtype, d, size_t(tokens[t]), x_.data() + t * d);
+        ropeTables(position_ + int(t), fullInvFreq_, fullCos_.data() + t * half, fullSin_.data() + t * half);
+        ropeTables(position_ + int(t), slidingInvFreq_, slidingCos_.data() + t * half, slidingSin_.data() + t * half);
+    }
+
+    for (Layer &l : layers_) {
+        std::copy(x_.begin(), x_.begin() + n * d, h_.begin());
+        rmsnorms(h_.data(), l.operatorNorm, n);
+        if (l.type == Lfm3LayerType::Conv) conv(l, n);
+        else attention(l, n);
+        rmsnorms(out_.data(), l.postOperatorNorm, n);
+        add(x_.data(), out_.data(), n * d);
+
+        std::copy(x_.begin(), x_.begin() + n * d, h_.begin());
+        rmsnorms(h_.data(), l.ffnNorm, n);
+        products({{&l.w1, gate_.data()}, {&l.w3, up_.data()}}, h_.data(), n);
+        // silu(w1 h) * w3 h
+        const auto glu = [&](size_t begin, size_t end) {
+            for (size_t j = begin; j < end; j++) gate_[j] = gate_[j] / (1.0f + std::exp(-gate_[j])) * up_[j];
+        };
+        if (n == 1) glu(0, ff);
+        else pool_.parallelFor(n * ff, ff, glu, options_.prefillThreads);
+        products({{&l.w2, out_.data()}}, gate_.data(), n);
+        rmsnorms(out_.data(), l.postFfnNorm, n);
+        add(x_.data(), out_.data(), n * d);
+    }
+    position_ += int(n);
+    if (logits == Logits::None) return {};
+
+    // the head: for the last token, or for all of them
+    const size_t first = logits == Logits::Last ? n - 1 : 0, rows = n - first;
+    float *hidden = x_.data() + first * d;
+    rmsnorms(hidden, finalNorm_, rows);
+    logits_.resize(rows * size_t(c.vocabSize));
+    products({{&embed_, logits_.data()}}, hidden, rows);
+    return logits_;
 }
 
 std::span<const float> Lfm3Engine::decode(int32_t token, bool computeLogits) {
-    const Lfm3Config &c = config_;
-    require(token >= 0 && token < c.vocabSize, "token id " + std::to_string(token) + " out of range");
-    const size_t d = c.hiddenSize, ff = c.intermediateSize;
-
-    dequantizeRow(embed_.data, embed_.dtype, d, size_t(token), x_.data());
-    ropeTables(position_, fullInvFreq_, fullCos_, fullSin_);
-    ropeTables(position_, slidingInvFreq_, slidingCos_, slidingSin_);
-
-    for (Layer &l : layers_) {
-        std::copy(x_.begin(), x_.end(), h_.begin());
-        rmsnorm(h_.data(), l.operatorNorm.data(), d, c.normEps);
-        if (l.type == Lfm3LayerType::Conv) conv(l);
-        else attention(l);
-        rmsnorm(out_.data(), l.postOperatorNorm.data(), d, c.normEps);
-        add(x_.data(), out_.data(), d);
-
-        std::copy(x_.begin(), x_.end(), h_.begin());
-        rmsnorm(h_.data(), l.ffnNorm.data(), d, c.normEps);
-        products({{&l.w1, gate_.data()}, {&l.w3, up_.data()}}, h_);
-        for (size_t j = 0; j < ff; j++) gate_[j] = gate_[j] / (1.0f + std::exp(-gate_[j])) * up_[j]; // silu(w1 h) * w3 h
-        products({{&l.w2, out_.data()}}, gate_);
-        rmsnorm(out_.data(), l.postFfnNorm.data(), d, c.normEps);
-        add(x_.data(), out_.data(), d);
-    }
-    position_++;
-    if (!computeLogits) return {};
-
-    rmsnorm(x_.data(), finalNorm_.data(), d, c.normEps);
-    products({{&embed_, logits_.data()}}, x_);
-    return logits_;
+    return forward(std::span(&token, 1), computeLogits ? Logits::Last : Logits::None);
 }
+
+std::span<const float> Lfm3Engine::prefill(std::span<const int32_t> tokens, bool computeLogits) {
+    std::span<const float> logits;
+    for (size_t i = 0; i < tokens.size(); i += size_t(options_.batch)) {
+        const size_t n = std::min(tokens.size() - i, size_t(options_.batch));
+        const bool last = i + n == tokens.size();
+        logits = forward(tokens.subspan(i, n), last && computeLogits ? Logits::Last : Logits::None);
+    }
+    return logits;
+}
+
+std::span<const float> Lfm3Engine::evaluate(std::span<const int32_t> tokens) { return forward(tokens, Logits::All); }
 
 } // namespace pi
