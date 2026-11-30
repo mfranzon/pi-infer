@@ -1,10 +1,11 @@
 # Writes the tokenizer test fixtures: texts with the pre-tokenizer pieces, ids and decoded text that
 # Hugging Face `tokenizers` produces for them. Checked by `pim-tokenize <tokenizer.json> --check`.
 #
-#   uv run --with tokenizers python -I tools/gen-tokenizer-fixtures.py <hf-model-folder> > tests/data/lfm3-tokenizer.json
+#   uv run --with tokenizers python -I tools/gen-tokenizer-fixtures.py <hf-model-folder> <name> > tests/data/<model>-tokenizer.json
 #
 # Texts: hand-picked edge cases, the model folder's own text files in chunks, and random strings
-# mixing many scripts, whitespace kinds, contractions, added tokens and arbitrary code points.
+# mixing many scripts, whitespace kinds, contractions, added tokens, combining marks (for NFC) and arbitrary
+# code points.
 
 import json
 import os
@@ -13,7 +14,7 @@ import sys
 
 from tokenizers import Tokenizer
 
-folder = sys.argv[1]
+folder, name = sys.argv[1], sys.argv[2]
 tok = Tokenizer.from_file(os.path.join(folder, "tokenizer.json"))
 added = [t.content for t in tok.get_added_tokens_decoder().values()]
 
@@ -46,6 +47,9 @@ HAND = [
     "你好，世界！今天天气很好。日本語のテキスト、カタカナ。한국어 텍스트",
     "emoji 😀😃 👍🏽 👨‍👩‍👧‍👦 🇮🇹 ❤️ ✅",
     "combining: é ä कि ñ",
+    "NFC: e\u0301 a\u0308 o\u0302\u0323 o\u0323\u0302 \u212b \u2126 \u0344 \u0958 \u1100\u1161\u11a8 \uac00\u11a8 a\u0316\u0301",
+    "decomposed: Cafe\u0301 nai\u0308ve \u1112\u1161\u11ab\u1100\u1173\u11af Ve\u0300\u0323ne\u0301",
+    "12 345 6789 2026-11-30 3.14159 \u0661\u0662\u0663 \uff10\uff11",
     "zero​width‍joiner﻿bom",
     "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n<think>\n</think>\nHi!<|im_end|>",
     "<|startoftext|><|im_start|>system\nYou are helpful.<|im_end|>",
@@ -69,6 +73,8 @@ FRAGMENTS = [
     "café", "naïve", "Straße", "ÉCOLE", "Привет", "мир", "Γεια", "שלום", "مرحبا", "नमस्ते", "สวัสดี",
     "你好", "世界", "日本語", "カタカナ", "한국어", "😀", "👍🏽", "👨‍👩‍👧", "🇮🇹", "❤️",
     "é", "̈", "​", "‍", "﻿",
+    "\u0301", "\u0323", "\u0302", "\u0316", "\u0345", "\u05b0", "\u093c", "\u0b3e", "\u0b47",
+    "\u1100", "\u1161", "\u11a8", "\uac00", "\u212b", "\u2126", "\u0958", "\u2adc", "\u1e0a",
 ] + added + ["<|im_", "<think", "|>", "</"]
 
 
@@ -88,7 +94,7 @@ def random_text(rng):
 
 def file_chunks():
     for name in sorted(os.listdir(folder)):
-        if not name.endswith((".json", ".jinja", ".py", ".md", ".txt")) or name == "tokenizer.json":
+        if not name.endswith((".json", ".jinja", ".py", ".md", ".txt")) or name in ("tokenizer.json", "vocab.json", "merges.txt"):
             continue
         with open(os.path.join(folder, name), encoding="utf-8") as f:
             text = f.read()
@@ -107,5 +113,5 @@ def case(text):
 
 rng = random.Random(20261129)
 texts = HAND + list(file_chunks()) + [random_text(rng) for _ in range(3000)]
-json.dump({"tokenizer": "LiquidAI/LFM3-1.7B", "cases": [case(t) for t in texts]}, sys.stdout, ensure_ascii=False)
+json.dump({"tokenizer": name, "cases": [case(t) for t in texts]}, sys.stdout, ensure_ascii=False)
 sys.stdout.write("\n")

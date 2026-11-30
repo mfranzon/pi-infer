@@ -11,8 +11,12 @@ namespace pi {
 
 using unicode::CharClass;
 
-static constexpr std::string_view kSplitPattern =
-    R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
+// The split patterns this file matches by hand, by how many digits \p{N} takes: LFM3's {1,3}, Qwen's one.
+static constexpr std::string_view kSplitPatterns[] = {
+    R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re",
+    R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re",
+};
+static constexpr size_t kSplitDigits[] = {3, 1};
 
 namespace {
 
@@ -35,7 +39,7 @@ char foldContraction(uint32_t cp) {
 
 // Length in characters of the regex match at chars[i], trying the alternatives in order like a
 // backtracking engine would.
-size_t matchAt(const std::vector<Char> &chars, size_t i) {
+size_t matchAt(const std::vector<Char> &chars, size_t i, size_t maxDigits) {
     const size_t n = chars.size();
     const auto cls = [&](size_t k) { return chars[k].cls; };
 
@@ -61,10 +65,10 @@ size_t matchAt(const std::vector<Char> &chars, size_t i) {
         }
     }
 
-    // \p{N}{1,3}
+    // \p{N}{1,maxDigits}
     if (cls(i) == CharClass::Number) {
         size_t j = i;
-        while (j < n && j - i < 3 && cls(j) == CharClass::Number) j++;
+        while (j < n && j - i < maxDigits && cls(j) == CharClass::Number) j++;
         return j - i;
     }
 
@@ -130,9 +134,16 @@ void require(bool ok, const std::string &what) {
 
 bool isNullOr(const json::Value *v, bool value) { return !v || v->isNull() || (v->isBool() && v->asBool() == value); }
 
-void checkPipeline(const json::Value &root) {
+struct Pipeline {
+    bool nfc = false;
+    size_t maxDigits = 3;
+};
+
+Pipeline checkPipeline(const json::Value &root) {
+    Pipeline pipeline;
     const json::Value *normalizer = root.find("normalizer");
-    require(!normalizer || normalizer->isNull(), "normalizer");
+    pipeline.nfc = normalizer && !normalizer->isNull();
+    require(!pipeline.nfc || (*normalizer)["type"].asString() == "NFC", "normalizer");
 
     const json::Value &pre = root["pre_tokenizer"];
     require(pre["type"].asString() == "Sequence" && pre["pretokenizers"].size() == 2, "pre_tokenizer");
@@ -141,7 +152,10 @@ void checkPipeline(const json::Value &root) {
                 !split["invert"].asBool(),
         "pre_tokenizer split");
     const json::Value *pattern = split["pattern"].find("Regex");
-    require(pattern && pattern->asString() == kSplitPattern, "split pattern");
+    require(pattern, "split pattern");
+    const auto known = std::find(std::begin(kSplitPatterns), std::end(kSplitPatterns), pattern->asString());
+    require(known != std::end(kSplitPatterns), "split pattern");
+    pipeline.maxDigits = kSplitDigits[known - std::begin(kSplitPatterns)];
     const json::Value &byteLevel = pre["pretokenizers"][1];
     require(byteLevel["type"].asString() == "ByteLevel" && !byteLevel["add_prefix_space"].asBool() &&
                 !byteLevel["use_regex"].asBool(),
@@ -159,11 +173,12 @@ void checkPipeline(const json::Value &root) {
     const json::Value *post = root.find("post_processor");
     require(!post || post->isNull() || (*post)["type"].asString() == "ByteLevel", "post_processor");
     require(root["decoder"]["type"].asString() == "ByteLevel", "decoder");
+    return pipeline;
 }
 
 } // namespace
 
-std::vector<std::string_view> preTokenize(std::string_view text) {
+std::vector<std::string_view> preTokenize(std::string_view text, size_t maxDigits) {
     std::vector<Char> chars;
     chars.reserve(text.size());
     for (size_t pos = 0, len; pos < text.size(); pos += len) {
@@ -173,7 +188,7 @@ std::vector<std::string_view> preTokenize(std::string_view text) {
     }
     std::vector<std::string_view> pieces;
     for (size_t i = 0; i < chars.size();) {
-        const size_t j = i + matchAt(chars, i);
+        const size_t j = i + matchAt(chars, i, maxDigits);
         const size_t end = j < chars.size() ? chars[j].offset : text.size();
         pieces.push_back(text.substr(chars[i].offset, end - chars[i].offset));
         i = j;
@@ -186,7 +201,9 @@ Tokenizer Tokenizer::load(const std::string &path) { return fromJsonText(readTex
 Tokenizer Tokenizer::fromJsonText(std::string_view text) { return Tokenizer(json::parse(text)); }
 
 Tokenizer::Tokenizer(const json::Value &root) {
-    checkPipeline(root);
+    const Pipeline pipeline = checkPipeline(root);
+    nfc_ = pipeline.nfc;
+    maxDigits_ = pipeline.maxDigits;
     const json::Value &model = root["model"];
     const json::Value *ignoreMerges = model.find("ignore_merges");
     ignoreMerges_ = ignoreMerges && ignoreMerges->asBool();
@@ -308,7 +325,12 @@ void Tokenizer::encodeWord(std::string_view word, std::vector<int32_t> &out) con
 }
 
 void Tokenizer::encodeSegment(std::string_view segment, std::vector<int32_t> &out) const {
-    for (std::string_view piece : preTokenize(segment)) encodeWord(piece, out);
+    if (nfc_) {
+        const std::string normalized = unicode::nfc(segment);
+        for (std::string_view piece : preTokenize(normalized, maxDigits_)) encodeWord(piece, out);
+    } else {
+        for (std::string_view piece : preTokenize(segment, maxDigits_)) encodeWord(piece, out);
+    }
 }
 
 std::vector<int32_t> Tokenizer::encode(std::string_view text) const {

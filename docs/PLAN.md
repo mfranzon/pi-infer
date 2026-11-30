@@ -311,6 +311,86 @@ Designed from measurements, not from dllama's choices:
 Constraint: pi1 browns out under load on its shared charger; plan for 3 nodes until it has its own supply.
 pi4 throttles on under-voltage with 4 cores of sdot (prefill), not with decode's 3 threads.
 
+## Milestone 8: Qwen3-4B
+
+Written 2026-11-30, taken ahead of milestone 7. Second model: `Qwen/Qwen3-4B` (the hybrid-thinking release,
+`enable_thinking` like LFM3's). HF source in `../pi-engine/models/qwen3-4b`. Numbers marked *estimate* are
+arithmetic until measured.
+
+**The model.** A plain dense transformer: 36 layers, each GQA attention (32 query heads, 8 KV heads, head dim
+128, RMSNorm on q and k per head, RoPE θ = 1e6 over the full head) and a SwiGLU MLP (2560 → 9728), pre-norms,
+tied head, vocabulary 151 936. No conv layers, no sliding window, no output gate: a subset of what the LFM3
+engine already does, so the kernels, thread pool, sampler and JSON grammar carry over unchanged.
+
+**What is different, and what it costs** (*estimates*):
+
+| | LFM3-1.7B | Qwen3-4B |
+|---|---|---|
+| Weights | 1.73 G | 4.02 G (tied head 0.39 G, 10%) |
+| q4 GB / token | 0.97 | 2.26 |
+| Decode ceiling at 12.4 GB/s | 13.8 tok/s | **~5.5 tok/s** |
+| Prefill MAC / token at 150 GMAC/s | ~1.7 G, ~100 tok/s | ~4 G, **~37 tok/s** |
+| KV cache, f16 | 12 KB / position | **144 KB / position** (36 × 2 × 8 × 128 × 2 B) |
+
+- **Memory is the constraint, not speed.** A 4 GB Pi holds ~3.7 GB for us: 2.26 GB of q4 weights leave ~1.2 GB
+  after the OS and scratch, so the f16 KV cache fits **~8K positions at most; default 4096** (0.6 GB). An
+  int8 KV cache (blocks of 32 + scale, like the activations) would double that, step 8.6.
+- **bf16 (8 GB) and q8 (4.3 GB) do not fit on a Pi.** Quality against bf16 (`pim-quality`) and the f32
+  reference against HF run on the Mac only; on the Pi the q4 engine is checked against the q4 reference.
+- HF transformers in f32 needs ~16 GB to produce the reference fixtures: fits the Mac's 24 GB, nothing else.
+
+**8.0 Model files and the generic parts.** Download, convert to bf16 and q4 (`pim-convert` is model-agnostic),
+check `pim-inspect --verify`. Confirm the config (tied head, no bias, RoPE scaling none) and that every matrix
+dimension is a multiple of 32 × 4 for the q4 layout.
+
+**8.1 Tokenizer.** ✅ Qwen's `tokenizer.json` differs from LFM3's in two places, both now handled:
+- an **NFC normalizer** (`unicode::nfc`, `src/nfc_tables.cpp` from `tools/gen-nfc-tables.py`). HF `tokenizers`
+  is on an older Unicode than Python's 15.1 (108 combining classes and one decomposition differ), so the tables
+  start from `unicodedata` and are cut down by probing `tokenizers` itself: its NFD per code point, a mark's class
+  only if it reorders past U+0345, a composition only if its NFC rebuilds it. The generator runs the same
+  algorithm in Python on the tables and checks it against `tokenizers` on every code point (NFC and NFD), mark
+  pairs and 300K random mark / jamo sequences; it catches a broken blocking rule or a missing reorder. Text
+  without a code point NFC could touch (ASCII, most text) is not decomposed. NFC applies between added tokens.
+- the split regex's **`\p{N}` takes one digit**: the pattern must be one of the two known ones, the digit count
+  follows from it.
+Check: `gen-tokenizer-fixtures.py` on Qwen3 (3065 texts, 992 of which NFC changes; with NFC off, exactly those
+992 fail): identical ids to HF on the Mac and pi4, LFM3's 3072 too. Also visible: the vocabulary has 151 669
+tokens and the embedding 151 936 rows (the padding ids must never be sampled), and the chat template is in
+`tokenizer_config.json`, not `chat_template.jinja` (8.0 / 8.5 embed it).
+
+**8.2 f32 reference.** `src/qwen3.hpp` (`Qwen3Reference`): one token at a time, double accumulation, weights
+widened from the file, the same shape as `Lfm3Reference`. `tools/gen-qwen3-reference.py` and `make
+check-reference MODEL=...`: logits within ~3e-4 of HF transformers f32 on 3 prompts, greedy identical. Mac only
+(bf16 file); on a Pi the reference runs on the q4 file for 8.3's checks.
+
+**8.3 Engine, and one engine interface.** `src/qwen3_engine.hpp` (`Qwen3Engine`), reusing kernels and the
+attention code. To keep the tools model-agnostic, an `Engine` interface (`decode`, `prefill`, `evaluate`,
+`checkpoint`/`restore`, `reset`, `position`, `maxContext`, `vocabSize`) that `Lfm3Engine` and `Qwen3Engine`
+implement, chosen by `config.json`'s `model_type` (`createEngine`); `ChatSession`, `pim-run`, `pim-chat`,
+`pim-serve`, `pim-quality` take it. Qwen3's checkpoint is just a position (every layer is full attention).
+`--context N` everywhere, the default fitted to free memory.
+Checks: a tiny random Qwen3 model (batch vs decode, checkpoint restore), `pim-quality engine:` / `prefill:`
+against the q4 reference (KL ~0.001 expected, as LFM3), LFM3's numbers unchanged.
+
+**8.4 Speed on a Pi.** `tools/bench.sh` for Qwen3; dllama's baseline from its own converter
+(`qwen3_4b_q40`, it supports Qwen3) on the same Pi. Targets: decode within 10% of the ~180 ms floor (~5 tok/s),
+prefill ~30 tok/s. pi2 has 4.4 GB of disk free and 3.2 GB of RAM available: the q4 file and dllama's q40
+(~2.3 GB each) do not fit side by side, so one at a time or on another Pi. Quality table for q4 (and q4 with q8 head) against bf16, as in 5.1, on the Mac.
+
+**8.5 Chat format.** Qwen3's `chat_template.jinja` written out by hand as LFM3's was: ChatML, the
+generation prompt `<|im_start|>assistant\n` (thinking off appends `<think>\n\n</think>\n\n`), earlier turns'
+reasoning dropped relative to the last real user query (tool responses travel as user turns and do not
+count), tools as JSON lines in `<tools>` with Hermes instructions, calls as `<tool_call>\n{"name", "arguments"}\n
+</tool_call>` (JSON, not LFM3's XML parameters). A `ChatFormat` per model behind `renderChat` /
+`parseAssistantReply` / `ToolCallStream`. Fixtures from HF `apply_chat_template` as `lfm3-chat.json`.
+Generation defaults from the embedded config (Qwen3: temperature 0.6, top-k 20, top-p 0.95).
+
+**8.6 Serving.** `pim-chat` and `pim-serve` on Qwen3: the openai client (plain, streamed, tools, json_schema)
+and Local Office, on the Mac and on a Pi. Then, if the context matters, the int8 KV cache.
+
+Exit: Qwen3-4B q4 on one Pi with HF-identical tokenization and chat format, logits checked against HF on the
+Mac, decode within 10% of its bandwidth floor and faster than dllama's q40, served by `pim-serve`.
+
 ## Open questions
 
 - Why does bandwidth drop with threads (DRAM bank/page conflicts between streams)? Worth trying: fewer

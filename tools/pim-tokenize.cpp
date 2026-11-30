@@ -55,7 +55,7 @@ static int check(const Tokenizer &tok, const std::string &path) {
         if (const json::Value *pieces = cases[c].find("pieces")) {
             std::vector<int32_t> expected, got;
             for (const json::Value &p : pieces->asArray()) expected.push_back(static_cast<int32_t>(p.asInt()));
-            for (std::string_view p : preTokenize(text)) got.push_back(static_cast<int32_t>(p.size()));
+            for (std::string_view p : tok.pieces(text)) got.push_back(static_cast<int32_t>(p.size()));
             if (got != expected) report("pieces", "piece byte lengths " + idsText(got) + "\n  HF: " + idsText(expected));
         }
 

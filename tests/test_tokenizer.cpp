@@ -43,6 +43,26 @@ TEST(pretokenize_matches_hf) {
     CHECK(preTokenize("").empty());
 }
 
+TEST(pretokenize_one_digit) { // Qwen's pattern: \p{N} instead of \p{N}{1,3}
+    CHECK(preTokenize("12345 ab12", 1) == (Pieces{"1", "2", "3", "4", "5", " ab", "1", "2"}));
+    CHECK(preTokenize("x 7\xC2\xBD", 1) == (Pieces{"x", " ", "7", "\xC2\xBD"}));
+}
+
+// Expected strings from HF tokenizers' normalizers.NFC().
+TEST(unicode_nfc) {
+    CHECK(unicode::nfc("plain ascii") == "plain ascii");
+    CHECK(unicode::nfc("caf\xC3\xA9") == "caf\xC3\xA9");                        // already composed
+    CHECK(unicode::nfc("cafe\xCC\x81") == "caf\xC3\xA9");                       // e + U+0301
+    CHECK(unicode::nfc("\xE2\x84\xAB") == "\xC3\x85");                          // U+212B ANGSTROM -> U+00C5
+    CHECK(unicode::nfc("o\xCC\xA3\xCC\x82") == "\xE1\xBB\x99");               // o + dot below + circumflex
+    CHECK(unicode::nfc("o\xCC\x82\xCC\xA3") == "\xE1\xBB\x99");               // either order
+    CHECK(unicode::nfc("a\xCC\x96\xCC\x81") == "\xC3\xA1\xCC\x96");          // a + 0316 (220) + 0301 (230)
+    CHECK(unicode::nfc("\xE1\x84\x80\xE1\x85\xA1\xE1\x86\xA8") == "\xEA\xB0\x81"); // jamo -> U+AC01
+    CHECK(unicode::nfc("\xE0\xA5\x98") == "\xE0\xA4\x95\xE0\xA4\xBC");       // U+0958, a composition exclusion
+    CHECK(unicode::nfc("e\xFF\xCC\x81") == "e\xFF\xCC\x81");                    // an invalid byte blocks
+    CHECK(unicode::nfc("\xCC\x81" "e") == "\xCC\x81" "e");                              // no starter before the mark
+}
+
 TEST(pretokenize_invalid_utf8) {
     // Each invalid byte is an "other" character: they group like punctuation, nothing is lost.
     CHECK(preTokenize("ab\xFF\xFE cd") == (Pieces{"ab", "\xFF\xFE", " cd"}));

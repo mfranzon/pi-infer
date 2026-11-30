@@ -14,12 +14,13 @@ namespace pi {
 
 // The pieces the split regex cuts text into before BPE, in order and covering all of it:
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-// Invalid UTF-8 bytes count as one "other" character each.
-std::vector<std::string_view> preTokenize(std::string_view text);
+// with \p{N}{1,maxDigits}: 3 for LFM3, 1 for Qwen. Invalid UTF-8 bytes count as one "other" character each.
+std::vector<std::string_view> preTokenize(std::string_view text, size_t maxDigits = 3);
 
 // Byte-level BPE from a Hugging Face tokenizer.json, giving the same ids as HF `tokenizers`.
-// Only the pipeline LFM3 uses is implemented (no normalizer, the split regex above, byte-level
-// BPE, no post-processor tokens); a tokenizer.json that asks for anything else is rejected.
+// Only the pipelines of LFM3 and Qwen are implemented (no normalizer or NFC, the split regex above with
+// 3 or 1 digits, byte-level BPE, no post-processor tokens); a tokenizer.json that asks for anything else is
+// rejected. NFC applies to the text between added tokens, as HF does for added tokens not "normalized".
 class Tokenizer {
 public:
     static Tokenizer load(const std::string &tokenizerJsonPath);
@@ -36,6 +37,8 @@ public:
     int32_t addedTokenId(std::string_view content) const; // -1 if there is none
     bool isSpecial(int32_t id) const { return special_.at(id); }
     bool isAdded(int32_t id) const { return isAdded_.at(id); } // "<|im_end|>", "<think>", ...: not BPE text
+    // The pieces this tokenizer's split regex cuts `text` into (before normalization).
+    std::vector<std::string_view> pieces(std::string_view text) const { return preTokenize(text, maxDigits_); }
 
 private:
     struct StringHash {
@@ -60,6 +63,8 @@ private:
     std::array<int32_t, 256> byteIds_;                                             // -1: no token
     std::unordered_map<uint64_t, Merge> merges_;                                    // (left << 32 | right)
     bool ignoreMerges_ = false;
+    bool nfc_ = false;
+    size_t maxDigits_ = 3;
     std::vector<AddedToken> added_;                   // longest first
     std::array<std::vector<uint16_t>, 256> addedByFirstByte_; // indices into added_
 };
