@@ -116,3 +116,21 @@ TEST(sampler_matches_hf) {
     }
     CHECK(cases == 18);
 }
+
+TEST(sampler_allowed) {
+    const std::vector<float> logits = {0.0f, std::log(2.0f), std::log(3.0f), std::log(4.0f)}; // p = 0.1 .. 0.4
+    const auto even = [](int32_t t) { return t % 2 == 0; };
+    // the distribution restricted to the allowed tokens: 0.1 and 0.3 become 0.25 and 0.75
+    Sampler all(params(1, 0, 1, 1));
+    std::map<int32_t, double> f;
+    const int draws = 100000;
+    for (int i = 0; i < draws; i++) f[all.sample(logits, {}, {}, even)] += 1.0 / draws;
+    CHECK(f.size() == 2 && std::fabs(f[0] - 0.25) < 0.006 && std::fabs(f[2] - 0.75) < 0.006);
+    // no candidate allowed: greedy and top-k take the best allowed token of the logits
+    Sampler greedy(params(0, 0, 1, 1)), top1(params(1, 1, 1, 1));
+    CHECK(greedy.sample(logits, {}, {}, even) == 2);
+    CHECK(top1.sample(logits, {}, {}, even) == 2);
+    const std::vector<int32_t> ban2 = {2};
+    CHECK(top1.sample(logits, {}, ban2, even) == 0);
+    CHECK_THROWS(top1.sample(logits, {}, ban2, [](int32_t t) { return t == 2; }));
+}

@@ -234,7 +234,7 @@ completions over a small HTTP/1.1 server of our own (`src/http.hpp`, POSIX socke
   or a top-level `enable_thinking`. Thinking comes back in `reasoning_content` (as llama-server and vLLM send it;
   `--think-inline` puts it in content as `<think>…</think>`, as dllama-api does).
 - `response_format` json_object / json_schema is asked for in words at the end of the last user message (what
-  Local Office does for dllama): not enforced. Ignored and logged: stop (tools: 6.5). Images are refused
+  Local Office does for dllama), and enforced since 6.6. Ignored and logged: stop (tools: 6.5). Images are refused
   with 400.
 - Requests that extend the conversation reuse the engine's work (`ChatSession`, 6.3); a client that disconnects
   stops its stream. The think tags are not sampled where they cannot belong (`<think>` never, `</think>` only
@@ -272,6 +272,30 @@ with the same `tool_call_id` share one, a part per line).
   arguments (`"days": 3`, `"a": 17.5`), the same replies streamed and not, 11.7–11.9 tok/s on pi2; the turn
   after the results reuses 202 of 242 prompt tokens (thinking off) and 287 of 326 (on, back to the
   checkpoint). Tests also pass under ASan + UBSan on pi4.
+
+**6.6 JSON replies.** ✅ `response_format` is enforced while sampling. `src/json_grammar.hpp` compiles a JSON
+schema (or "any object" for `json_object`) into a byte-level matcher: a pushdown automaton whose stacks fork
+where the schema branches (anyOf, type lists, enum values, property names sharing a prefix), so there is no
+grammar engine and no per-tokenizer precomputation.
+- Enforced: type, enum, const, properties (any order, each once), required, additionalProperties, items,
+  min/maxItems, min/maxLength, anyOf / oneOf, allOf of one schema, nullable, local `$ref`, recursion included.
+  An object with properties takes no other keys unless additionalProperties allows them. Not enforced
+  (logged as ignored): pattern, format, numeric bounds, uniqueItems, prefixItems, not, if/then. Whitespace runs
+  are capped at 48 bytes and numbers at 32 bytes, nesting at 32 levels; nothing may follow the value.
+- `Sampler::sample(..., allowed)` draws from its usual distribution restricted to allowed tokens: it draws,
+  and if the token is refused it drops it and draws again (that gives the same distribution). After 8 refusals
+  it checks every candidate, and if none is allowed it masks the whole vocabulary. Greedy gives the best
+  allowed token. The usual case checks a token or two. A full-vocabulary pass costs 5–18 ms on the Mac.
+- `ChatSession` constrains only the answer: thinking stays free and the matcher starts after `</think>`. Added
+  tokens are never allowed, the end token only once the value is whole, and the reply stops as soon as the
+  value can go no further (a closed object), without decoding the end token. With `tools` the format is
+  only asked for in words, because the reply may be a call.
+- Checked with the `openai` client on the Mac and on pi2: json_object, a strict json_schema (enum, an array
+  with 2–4 items, required keys), thinking on (1573 tokens of thinking, then the JSON) and off, streamed. A
+  prompt that asks for a fenced markdown table and no JSON still yields valid JSON, greedy too, and at
+  temperature 1 with top-k 0. On pi2, JSON replies run at 11.7–12.2 tok/s, as fast as without a format. The
+  only slow case, 10.1 tok/s, is top-k 0, which sorts the full vocabulary anyway. Tests also pass under ASan
+  + UBSan on pi4.
 
 ## Milestone 7: several Pis
 

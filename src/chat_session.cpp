@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <optional>
 #include <stdexcept>
 
 namespace pi {
@@ -39,7 +40,8 @@ void ChatSession::reset() {
 }
 
 AssistantReply ChatSession::reply(const std::vector<ChatMessage> &messages, const ChatOptions &options,
-    Sampler &sampler, int maxTokens, const std::function<bool(std::string_view, bool)> &onText, Stats *stats) {
+    Sampler &sampler, int maxTokens, const std::function<bool(std::string_view, bool)> &onText, Stats *stats,
+    const JsonSchema *format) {
     Stats s;
     ChatOptions render = options;
     render.addGenerationPrompt = true;
@@ -91,11 +93,22 @@ AssistantReply ChatSession::reply(const std::vector<ChatMessage> &messages, cons
         pending.erase(0, n);
         return go;
     };
+    // a JSON answer: only tokens the matcher accepts, the end token once the value is whole
+    std::optional<JsonMatcher> json;
+    if (format && !thinking) json.emplace(*format);
+    const auto isEnd = [&](int32_t t) { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); };
+    const auto allowed = [&](int32_t t) {
+        if (isEnd(t)) return json->complete();
+        if (size_t(t) >= tokenizer_.vocabSize()) return false; // the logits can be padded past the vocabulary
+        const std::string &bytes = tokenizer_.tokenBytes(t);
+        return !tokenizer_.isAdded(t) && !bytes.empty() && json->accepts(bytes);
+    };
     s.finish = Stats::Finish::Length;
     for (int i = 0; i < maxTokens; i++) {
         const int32_t whileThinking[] = {thinkStart_}, otherwise[] = {thinkStart_, thinkEnd_};
-        const int32_t next = sampler.sample(logits, tokens, thinking ? std::span<const int32_t>(whileThinking) : otherwise);
-        if (std::find(eos_.begin(), eos_.end(), next) != eos_.end()) {
+        const std::span<const int32_t> banned = thinking ? std::span<const int32_t>(whileThinking) : otherwise;
+        const int32_t next = json ? sampler.sample(logits, tokens, banned, allowed) : sampler.sample(logits, tokens, banned);
+        if (isEnd(next)) {
             s.finish = Stats::Finish::Stop;
             break;
         }
@@ -104,10 +117,16 @@ AssistantReply ChatSession::reply(const std::vector<ChatMessage> &messages, cons
         if (thinking && next == thinkEnd_) {
             emit(true);
             thinking = false, atStart = true;
+            if (format) json.emplace(*format);
         } else {
             pending += tokenizer_.tokenBytes(next);
+            if (json) json->feed(tokenizer_.tokenBytes(next));
             if (!emit(false)) {
                 s.finish = Stats::Finish::Cancelled;
+                break;
+            }
+            if (json && json->finished()) {
+                s.finish = Stats::Finish::Stop;
                 break;
             }
         }

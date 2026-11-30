@@ -1,6 +1,7 @@
 #pragma once
 
 #include "chat.hpp"
+#include "json_grammar.hpp"
 #include "lfm3_engine.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
@@ -35,8 +36,13 @@ public:
     // Streams the reply to `messages` through onText(text, isThinking): UTF-8 pieces, the thinking first
     // (when thinking is on) and then the answer, without the <think> tags. onText returns false to stop.
     // Ends at an end token, after maxTokens, or when the context is full.
+    //
+    // With `format`, the answer is JSON the schema allows (src/json_grammar.hpp): each token is drawn only
+    // from those that keep it so (the thinking is free), and the reply ends as soon as the value can go no
+    // further, without waiting for the end token. Cut off by maxTokens, it is unfinished.
     AssistantReply reply(const std::vector<ChatMessage> &messages, const ChatOptions &options, Sampler &sampler,
-        int maxTokens, const std::function<bool(std::string_view text, bool isThinking)> &onText, Stats *stats = nullptr);
+        int maxTokens, const std::function<bool(std::string_view text, bool isThinking)> &onText, Stats *stats = nullptr,
+        const JsonSchema *format = nullptr);
 
     void reset(); // forget the engine's sequence
 

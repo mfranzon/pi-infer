@@ -113,7 +113,9 @@ in `reasoning_content` (`--think-inline` for `<think>` in the content), `reasoni
 `chat_template_kwargs.enable_thinking: false` to switch it off. One request at a time; a request that extends the
 previous conversation only prefills what is new. Tools: `tools` go into the system prompt as LFM3's template
 writes them, and the reply's calls come back as `tool_calls` (one complete call per chunk when streamed, by
-`index`), arguments typed by each tool's schema; send the results back as `tool` messages.
+`index`), arguments typed by each tool's schema; send the results back as `tool` messages. JSON replies:
+`response_format` `json_object` or `json_schema` is enforced while sampling (`src/json_grammar.hpp` lists the
+schema keywords it checks), so the answer always parses; with `tools` it is only asked for in words.
 
 ## Machine limits
 

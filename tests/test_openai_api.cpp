@@ -31,12 +31,26 @@ TEST(openai_parse_request) {
     CHECK(!parse(R"({"messages": [{"role": "user", "content": "x"}], "enable_thinking": false})").options.enableThinking);
     CHECK(parse(R"({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": "low"})").options.enableThinking);
 
-    // a JSON reply is asked for in words, on the last user message
+    // a JSON reply is asked for in words, on the last user message, and enforced
     r = parse(R"({"messages": [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"},
         {"role": "user", "content": "c"}], "response_format": {"type": "json_schema",
-        "json_schema": {"name": "n", "schema": {"type": "object"}}}})");
-    CHECK(r.messages[0].content == "a" && r.messages[2].content.rfind("c\n\nReply with only a JSON object", 0) == 0);
-    CHECK(r.messages[2].content.find("{\"type\":\"object\"}") != std::string::npos);
+        "json_schema": {"name": "n", "schema": {"type": "object", "properties": {"x": {"type": "string",
+        "format": "email"}}}}}})");
+    CHECK(r.messages[0].content == "a" && r.messages[2].content.rfind("c\n\nReply with only JSON", 0) == 0);
+    CHECK(r.messages[2].content.find("{\"type\":\"object\",") != std::string::npos);
+    CHECK(r.format && JsonMatcher(*r.format).accepts("{\"x\"") && !JsonMatcher(*r.format).accepts("{\"y\""));
+    CHECK(r.ignored.size() == 1 && r.ignored[0] == "response_format: format is not enforced");
+    r = parse(R"({"messages": [{"role": "user", "content": "x"}], "response_format": {"type": "json_object"}})");
+    CHECK(r.format && JsonMatcher(*r.format).accepts("{") && !JsonMatcher(*r.format).accepts("["));
+    CHECK(!parse(R"({"messages": [{"role": "user", "content": "x"}], "response_format": {"type": "text"}})").format);
+    // with tools the reply may be a call: only asked for
+    r = parse(R"({"messages": [{"role": "user", "content": "x"}], "response_format": {"type": "json_object"},
+        "tools": [{"type": "function", "function": {"name": "f"}}]})");
+    CHECK(!r.format && r.messages[0].content.find("JSON") != std::string::npos);
+    CHECK(parse(R"({"messages": [{"role": "user", "content": "x"}], "response_format": {"type": "json_object"},
+        "tools": [{"type": "function", "function": {"name": "f"}}], "tool_choice": "none"})").format);
+    CHECK(refused(R"({"messages": [{"role": "user", "content": "x"}], "response_format": {"type": "json_schema",
+        "json_schema": {"schema": {"type": "text"}}}})"));
 
     CHECK(refused("[]"));
     CHECK(refused(R"({"messages": []})"));

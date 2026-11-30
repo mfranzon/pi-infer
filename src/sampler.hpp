@@ -3,6 +3,7 @@
 #include "json.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <vector>
 
@@ -39,6 +40,13 @@ public:
     // never chosen.
     int32_t sample(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned = {});
 
+    // As sample(), choosing only tokens that `allowed` accepts: drawn from the distribution restricted to
+    // them (drawing again without the refused token, which gives the same law), or, when none of its
+    // candidates is allowed, from the distribution of the logits with every refused token removed. Each
+    // draw usually asks about a few tokens; the last case asks about the whole vocabulary.
+    int32_t sample(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned,
+        const std::function<bool(int32_t)> &allowed);
+
     // The distribution sample() draws from, over the whole vocabulary (greedy: all on the argmax).
     std::vector<double> probabilities(std::span<const float> logits, std::span<const int32_t> history,
         std::span<const int32_t> banned = {});
@@ -47,6 +55,7 @@ private:
     // Ranks the candidates into order_ / probs_ (best first); returns how many there are.
     size_t distribution(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned);
     double uniform(); // [0, 1)
+    int32_t draw(size_t n, double total); // from the first n candidates, probs_ summing to `total`
 
     SamplingParams params_;
     uint64_t state_;

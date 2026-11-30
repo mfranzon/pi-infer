@@ -117,12 +117,13 @@ struct Server {
         const SamplingParams sampling = openai::samplingFor(request, defaults, seeds());
         Sampler sampler(sampling);
         const int maxTokens = request.maxTokens.value_or(engine.maxContext());
+        const JsonSchema *format = request.format ? &*request.format : nullptr;
         std::string ignored;
         for (const std::string &f : request.ignored) ignored += (ignored.empty() ? " (ignored: " : ", ") + f;
         if (!ignored.empty()) ignored += ")";
-        std::printf("%s %s: %zu messages, %zu tools, %s, thinking %s%s%s\n", now().c_str(), id.c_str(), request.messages.size(),
+        std::printf("%s %s: %zu messages, %zu tools, %s, thinking %s%s%s%s\n", now().c_str(), id.c_str(), request.messages.size(),
             request.options.tools.size(), describe(sampling).c_str(), request.options.enableThinking ? "on" : "off",
-            request.stream ? ", streamed" : "", ignored.c_str());
+            format ? ", JSON reply" : "", request.stream ? ", streamed" : "", ignored.c_str());
         std::fflush(stdout);
 
         ChatSession::Stats stats;
@@ -133,7 +134,7 @@ struct Server {
         try {
             if (!request.stream) {
                 reply = session.reply(request.messages, request.options, sampler, maxTokens,
-                    [](std::string_view, bool) { return true; }, &stats);
+                    [](std::string_view, bool) { return true; }, &stats, format);
                 if (request.tools()) {
                     reply = parseAssistantReply("<think>" + reply.thinking.value_or("") + "</think>" + reply.content, request.options.tools);
                     for (ToolCall &call : reply.toolCalls) call.id = callId();
@@ -172,7 +173,7 @@ struct Server {
                     else if (request.tools()) sendAnswer(calls.feed(text));
                     else send(json::Value::object({{"content", json::Value::string(std::string(text))}}));
                     return !clientGone;
-                }, &stats);
+                }, &stats, format);
                 if (thinkInline && inThinking) send(json::Value::object({{"content", json::Value::string("</think>")}}));
                 if (request.tools()) sendAnswer(calls.finish());
                 if (!clientGone) {

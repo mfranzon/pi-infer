@@ -3,6 +3,7 @@
 #include "chat.hpp"
 #include "chat_session.hpp"
 #include "json.hpp"
+#include "json_grammar.hpp"
 #include "sampler.hpp"
 
 #include <optional>
@@ -18,7 +19,8 @@
 // temperature, top_p, top_k, repetition_penalty, seed (absent: the model's generation_config.json);
 // thinking off with reasoning_effort "none", chat_template_kwargs.enable_thinking false or a top-level
 // enable_thinking false. response_format (json_object / json_schema) is asked for in words at the end of
-// the last user message: the reply is not constrained. Tools: rendered into the system prompt as LFM3's
+// the last user message and enforced by constrained decoding (src/json_grammar.hpp), except when the
+// request has tools (the reply may call one instead): then it is only asked for. Tools: rendered into the system prompt as LFM3's
 // template does, and the reply's <tool_call> regions come back as tool_calls (finish_reason "tool_calls"),
 // arguments cast by the tool's schema as HF parse_response does; tool_choice "none" leaves the tools out,
 // "required" or a named function are not enforced. Ignored: model, n (1), stop, parallel_tool_calls, and
@@ -37,6 +39,7 @@ struct ChatRequest {
     std::optional<float> temperature, topP, repetitionPenalty;
     std::optional<int> topK;
     std::optional<uint64_t> seed;
+    std::optional<JsonSchema> format; // the reply must be JSON that this allows
     bool tools() const { return !options.tools.empty(); } // parse tool calls out of the reply
     std::vector<std::string> ignored; // fields that were present but not acted on, for the log
 };

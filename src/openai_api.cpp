@@ -71,17 +71,25 @@ ChatRequest parseChatRequest(const Value &body) {
         if (const Value *v = field(*kwargs, "enable_thinking")) r.options.enableThinking = boolean(*v, "enable_thinking");
     if (const Value *v = field(body, "enable_thinking")) r.options.enableThinking = boolean(*v, "enable_thinking");
 
-    // a JSON reply, asked for in words (as Local Office does for servers without constrained decoding)
+    // a JSON reply: asked for in words (the model has to know the schema), and enforced token by token
     if (const Value *format = field(body, "response_format"); format && format->isObject()) {
         const Value *type = field(*format, "type");
         const std::string kind = type && type->isString() ? type->asString() : "";
         std::string ask;
-        if (kind == "json_object") ask = "\n\nReply with only a JSON object, without code fences.";
-        else if (kind == "json_schema") {
+        if (kind == "json_object") {
+            ask = "\n\nReply with only a JSON object, without code fences.";
+            r.format = JsonSchema::anyObject();
+        } else if (kind == "json_schema") {
             const Value *spec = field(*format, "json_schema");
             const Value *schema = spec && spec->isObject() ? field(*spec, "schema") : nullptr;
-            ask = "\n\nReply with only a JSON object, without code fences" +
+            ask = "\n\nReply with only JSON, without code fences" +
                 (schema ? ", that matches this JSON schema:\n" + json::serialize(*schema) : std::string("."));
+            try {
+                r.format = schema ? JsonSchema::compile(*schema) : JsonSchema::anyObject();
+            } catch (const json::Error &e) {
+                throw BadRequest(std::string("response_format: ") + e.what());
+            }
+            for (const std::string &w : r.format->warnings()) r.ignored.push_back("response_format: " + w);
         } else if (kind != "text" && !kind.empty()) throw BadRequest("response_format type " + kind + " is not supported");
         if (!ask.empty()) {
             for (auto it = r.messages.rbegin(); it != r.messages.rend(); ++it)
@@ -103,6 +111,10 @@ ChatRequest parseChatRequest(const Value &body) {
     if (const Value *choice = field(body, "tool_choice")) {
         if (choice->isString() && choice->asString() == "none") r.options.tools.clear();
         else if (!(choice->isString() && choice->asString() == "auto")) r.ignored.push_back("tool_choice");
+    }
+    if (r.format && r.tools()) { // the reply may call a tool instead: asked for in words only
+        r.format.reset();
+        r.ignored.push_back("response_format (not enforced with tools)");
     }
     for (const char *key : {"stop", "logprobs", "functions", "parallel_tool_calls"})
         if (field(body, key)) r.ignored.push_back(key);

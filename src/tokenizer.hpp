@@ -35,6 +35,7 @@ public:
     size_t vocabSize() const { return bytes_.size(); }
     int32_t addedTokenId(std::string_view content) const; // -1 if there is none
     bool isSpecial(int32_t id) const { return special_.at(id); }
+    bool isAdded(int32_t id) const { return isAdded_.at(id); } // "<|im_end|>", "<think>", ...: not BPE text
 
 private:
     struct StringHash {
@@ -54,7 +55,7 @@ private:
     const Merge *findMerge(int32_t left, int32_t right) const;
 
     std::vector<std::string> bytes_; // token id -> the bytes it stands for
-    std::vector<bool> special_;
+    std::vector<bool> special_, isAdded_;
     std::unordered_map<std::string, int32_t, StringHash, std::equal_to<>> bpeIds_; // bytes -> BPE token
     std::array<int32_t, 256> byteIds_;                                             // -1: no token
     std::unordered_map<uint64_t, Merge> merges_;                                    // (left << 32 | right)

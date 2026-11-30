@@ -138,14 +138,47 @@ std::vector<double> Sampler::probabilities(std::span<const float> logits, std::s
     return out;
 }
 
-int32_t Sampler::sample(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned) {
-    const size_t n = distribution(logits, history, banned);
-    double u = uniform();
+int32_t Sampler::draw(size_t n, double total) {
+    double u = uniform() * total;
+    size_t last = 0;
     for (size_t i = 0; i < n; i++) {
+        if (probs_[i] <= 0) continue;
         if (u < probs_[i]) return order_[i];
         u -= probs_[i];
+        last = i;
     }
-    return order_[n - 1]; // rounding left u just past the end
+    return order_[last]; // rounding left u just past the end
+}
+
+int32_t Sampler::sample(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned) {
+    return draw(distribution(logits, history, banned), 1.0);
+}
+
+int32_t Sampler::sample(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned,
+    const std::function<bool(int32_t)> &allowed) {
+    size_t n = distribution(logits, history, banned);
+    // a few draws, each without the tokens refused so far
+    double total = 1.0;
+    for (int tries = 0; tries < 8 && total > 1e-9; tries++) {
+        const int32_t t = draw(n, total);
+        if (allowed(t)) return t;
+        const size_t i = size_t(std::find(order_.begin(), order_.begin() + ptrdiff_t(n), t) - order_.begin());
+        total -= probs_[i];
+        probs_[i] = 0;
+    }
+    // then every candidate at once
+    total = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (probs_[i] > 0 && !allowed(order_[i])) probs_[i] = 0;
+        total += probs_[i];
+    }
+    if (total > 0) return draw(n, total);
+    // none of them: the whole vocabulary
+    std::vector<int32_t> refused(banned.begin(), banned.end());
+    for (size_t t = 0; t < logits.size(); t++)
+        if (!allowed(int32_t(t))) refused.push_back(int32_t(t));
+    if (refused.size() >= logits.size()) throw std::runtime_error("sampler: no token is allowed");
+    return draw(distribution(logits, history, refused), 1.0);
 }
 
 } // namespace pi

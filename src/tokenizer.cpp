@@ -193,7 +193,7 @@ Tokenizer::Tokenizer(const json::Value &root) {
 
     const auto setToken = [&](int64_t id, std::string bytes) {
         require(id >= 0 && id < (1 << 30), "token id " + std::to_string(id));
-        if (static_cast<size_t>(id) >= bytes_.size()) bytes_.resize(id + 1), special_.resize(id + 1);
+        if (static_cast<size_t>(id) >= bytes_.size()) bytes_.resize(id + 1), special_.resize(id + 1), isAdded_.resize(id + 1);
         bytes_[id] = std::move(bytes);
     };
 
@@ -237,6 +237,7 @@ Tokenizer::Tokenizer(const json::Value &root) {
         const int32_t id = static_cast<int32_t>(t["id"].asInt());
         setToken(id, content);
         special_[id] = t["special"].asBool();
+        isAdded_[id] = true;
         added_.push_back({content, id});
     }
     std::stable_sort(added_.begin(), added_.end(),
