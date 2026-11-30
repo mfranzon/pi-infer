@@ -191,10 +191,20 @@ top-k 50, repetition penalty 1.1), stop at its `eos_token_id`; `pim-run --greedy
   the full vocabulary ~2% (tokens at or below (1 − top_p) / n are a tail HF drops anyway, so only the rest
   is sorted). A full sort of the 128K logits had cost 14%.
 
-**6.2 Chat formatting.** Render LFM3's ChatML (system / user / assistant, thinking on or off) as
-`chat_template.jinja` does, checked against HF `apply_chat_template` output. The template's generation
-prompt ends in `<think>` (thinking on) or `<think></think>`; `pim-run --chat` leaves it to the model today.
-Earlier turns keep only the final answer (their thinking is dropped). Tools later.
+**6.2 Chat formatting.** ✅ `src/chat.hpp`: LFM3's chat format written out by hand from `chat_template.jinja`
+(no Jinja engine), for system / user / assistant turns with thinking on or off. 84 renderings (21
+conversations × generation prompt with thinking on / off, none, preserved thinking) are identical to HF
+`apply_chat_template` (`tests/data/lfm3-chat.json`, `tools/gen-chat-fixtures.py`, which loads the tokenizer
+from its files so no model code runs). What the template does that matters later:
+- The generation prompt ends in `<think>` (thinking on) or `<think></think>` (off).
+- Assistant turns before the last user turn are rendered `<think></think>` + the answer (the text after any
+  `</think>`, trimmed): a conversation's earlier thinking is dropped, so the text the model generated is not
+  the text it is later shown. 6.3 has to re-prefill from where they differ, not just append.
+- `parseAssistantReply` splits a reply as the tokenizer config's response template does
+  (`<think>\n?` … `</think>\s*`).
+- Tools, tool turns, images and video throw for now. `isKnownChatTemplate` checks the embedded template byte
+  for byte (FNV-1a); `pim-run --chat [--system T] [--no-think]` warns if it differs.
+- `pim-quality --chat` keeps its own fixed wrapping (no `<think>`), so its numbers stay comparable.
 
 **6.3 CLI chat.** Multi-turn, reusing the KV cache of the conversation so far; streaming output.
 

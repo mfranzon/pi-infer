@@ -1,9 +1,10 @@
-// pim-run <model.pim> <prompt> [--chat] [--tokens N | --steps N] [--threads N] [--prefill-threads N] [--batch N]
+// pim-run <model.pim> <prompt> [--chat [--system TEXT] [--no-think]] [--tokens N | --steps N] [--threads N] [--prefill-threads N] [--batch N]
 //         [--context N] [--greedy] [--temperature T] [--top-k K] [--top-p P] [--repetition-penalty R] [--seed S]
 //
 // Generation with the fast engine (src/lfm3_engine.hpp), timing the prompt (prefilled in batches; --batch 1
-// feeds it a token at a time) and the answer separately. --chat wraps the prompt as one user turn of LFM3's
-// ChatML; otherwise it is fed as written (after <|startoftext|>). It stops at the model's eos_token_id.
+// feeds it a token at a time) and the answer separately. --chat makes the prompt a user turn of LFM3's chat
+// format (src/chat.hpp; --system adds a system turn, --no-think turns thinking off); otherwise it is fed as
+// written (after <|startoftext|>). It stops at the model's eos_token_id.
 //
 // Sampling (src/sampler.hpp) defaults to the model's generation_config.json; the flags override it, --greedy
 // takes the argmax. Without --seed the seed is random; it is printed, so a run can be repeated.
@@ -11,6 +12,7 @@
 // --steps N runs like dllama's `inference --steps N` (tools/bench.sh): N positions in all, prompt included,
 // without stopping at the end of a turn, and ends with dllama's Evaluation / Prediction summary.
 
+#include "chat.hpp"
 #include "lfm3_engine.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
@@ -29,7 +31,8 @@ static double seconds(Clock::time_point since) { return std::chrono::duration<do
 
 int main(int argc, char **argv) {
     std::string modelPath, prompt;
-    bool chat = false, havePrompt = false;
+    bool chat = false, havePrompt = false, think = true;
+    std::optional<std::string> system;
     int count = 256, steps = 0;
     Lfm3Engine::Options options;
     bool greedy = false;
@@ -40,6 +43,8 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; i++) {
             const std::string arg = argv[i];
             if (arg == "--chat") chat = true;
+            else if (arg == "--system" && i + 1 < argc) system = argv[++i];
+            else if (arg == "--no-think") think = false;
             else if (arg == "--tokens" && i + 1 < argc) count = std::stoi(argv[++i]);
             else if (arg == "--steps" && i + 1 < argc) steps = std::stoi(argv[++i]);
             else if (arg == "--threads" && i + 1 < argc) options.threads = std::stoi(argv[++i]);
@@ -57,7 +62,8 @@ int main(int argc, char **argv) {
             else throw std::runtime_error("unexpected argument: " + arg);
         }
         if (modelPath.empty() || !havePrompt) {
-            std::fprintf(stderr, "usage: pim-run <model.pim> <prompt> [--chat] [--tokens N | --steps N] [--threads N] "
+            std::fprintf(stderr, "usage: pim-run <model.pim> <prompt> [--chat [--system TEXT] [--no-think]] "
+                                 "[--tokens N | --steps N] [--threads N] "
                                  "[--prefill-threads N] [--batch N] [--context N] [--greedy] [--temperature T] "
                                  "[--top-k K] [--top-p P] [--repetition-penalty R] [--seed S]\n");
             return 2;
@@ -76,8 +82,18 @@ int main(int argc, char **argv) {
         Sampler sampler(sampling);
         const std::vector<int32_t> eos = eosTokens(generation);
         Lfm3Engine engine(model, options);
-        const std::string text = chat ? "<|startoftext|><|im_start|>user\n" + prompt + "<|im_end|>\n<|im_start|>assistant\n"
-                                      : "<|startoftext|>" + prompt;
+        std::string text = "<|startoftext|>" + prompt;
+        if (chat) {
+            const std::string_view *chatTemplate = model.findFile("chat_template.jinja");
+            if (!chatTemplate || !isKnownChatTemplate(*chatTemplate))
+                std::fprintf(stderr, "warning: the model's chat template is not the one src/chat.hpp implements\n");
+            std::vector<ChatMessage> messages;
+            if (system) messages.push_back({"system", *system, std::nullopt, true});
+            messages.push_back({"user", prompt, std::nullopt, true});
+            ChatOptions chatOptions;
+            chatOptions.enableThinking = think;
+            text = renderChat(messages, chatOptions);
+        }
         std::vector<int32_t> ids = tok.encode(text);
         const size_t promptTokens = ids.size();
         if (steps > 0) {

@@ -76,7 +76,7 @@ uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-refer
 ## Running
 
 ```sh
-./build/pim-run models/lfm3-1.7b-q4.pim "Explain how a CPU cache works." --chat
+./build/pim-run models/lfm3-1.7b-q4.pim "Explain how a CPU cache works." --chat    # --system TEXT --no-think
 #   --tokens N --threads N (decode) --prefill-threads N --batch N (prompt tokens per pass; 1: one at a time) --context N
 ```
 
@@ -86,8 +86,15 @@ The fast engine (`src/lfm3_engine.hpp`): q4 / q8 matrices through the kernels, f
 is prefilled in batches (compute-bound, 4 threads), the answer decoded a token at a time (memory-bound, 3
 threads). On a Pi 5: ~85 tok/s prompt, ~11.7 tok/s answer.
 
-The sampler is checked against transformers' logits processors (`tests/data/sampler.json`); regenerating:
-`uv run --with torch --with "transformers==5.20.1" python -I tools/gen-sampler-fixtures.py > tests/data/sampler.json`
+`--chat` renders LFM3's chat format (`src/chat.hpp`, written by hand from `chat_template.jinja`). The sampler
+and the chat format are checked against transformers (`tests/data/sampler.json`, `tests/data/lfm3-chat.json`);
+regenerating:
+
+```sh
+uv run --with torch --with "transformers==5.20.1" python -I tools/gen-sampler-fixtures.py > tests/data/sampler.json
+uv run --with "transformers==5.20.1" --with jinja2 python -I tools/gen-chat-fixtures.py path/to/LFM3-1.7B \
+    > tests/data/lfm3-chat.json
+```
 
 ```sh
 tools/bench.sh pi2          # dllama's benchmark (pi-engine pi/bench.sh) on a Pi: sync, build, run, summary
