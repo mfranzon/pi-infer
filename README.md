@@ -76,6 +76,7 @@ uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-refer
 ## Running
 
 ```sh
+./build/pim-chat models/lfm3-1.7b-q4.pim    # interactive; --system TEXT --no-think --hide-thinking --max-tokens N
 ./build/pim-run models/lfm3-1.7b-q4.pim "Explain how a CPU cache works." --chat    # --system TEXT --no-think
 #   --tokens N --threads N (decode) --prefill-threads N --batch N (prompt tokens per pass; 1: one at a time) --context N
 ```

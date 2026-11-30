@@ -206,7 +206,22 @@ from its files so no model code runs). What the template does that matters later
   for byte (FNV-1a); `pim-run --chat [--system T] [--no-think]` warns if it differs.
 - `pim-quality --chat` keeps its own fixed wrapping (no `<think>`), so its numbers stay comparable.
 
-**6.3 CLI chat.** Multi-turn, reusing the KV cache of the conversation so far; streaming output.
+**6.3 CLI chat.** ✅ `pim-chat <model.pim> [--system T] [--no-think] [--hide-thinking] [--max-tokens N]` plus
+the generation flags shared with `pim-run` (`src/cli.hpp`). Replies stream as they are generated, the thinking
+dimmed on a terminal; Ctrl-C stops a reply (it stays in the conversation), `/reset`, `/think`, `/quit`; a line
+ending in `\` continues.
+- `src/chat_session.hpp` (`ChatSession`): takes the whole conversation each turn, as an HTTP API receives it,
+  renders and tokenizes it, and prefills only what the engine does not already have. The engine is
+  checkpointed at the end of every prompt (`Lfm3Engine::checkpoint / restore`: the conv layers' last inputs
+  and the sliding rings, ~4 MB; full-attention entries before the position are never overwritten): when the
+  new rendering keeps the engine's sequence it appends, when it differs inside the last reply (thinking
+  dropped, an answer the template trims) it goes back to the checkpoint, otherwise it starts over.
+- Streams UTF-8 whole (a character split across tokens is held back), separates thinking from the answer at
+  the `</think>` token, and drops the newline after `<think>` and the whitespace after `</think>`, as the
+  response template does. Ends at an end token, `--max-tokens`, or a full context.
+- Checks: the tiny-model test restores a checkpoint after the window and the ring were overwritten and gets
+  logits identical to a fresh run; scripted conversations on the Mac and pi2 (11.6–12 tok/s): with thinking
+  off a turn reuses everything before it; with thinking on, everything up to the previous reply.
 
 **6.4 HTTP API** compatible with what Local Office already speaks to dllama-api (chat completions,
 streaming). One request at a time first.

@@ -53,6 +53,18 @@ public:
     // [tokens.size(), vocab], valid until the next call. For scoring text.
     std::span<const float> evaluate(std::span<const int32_t> tokens);
 
+    // The sequence state at a position, to come back to after feeding more tokens: what later tokens
+    // overwrite (the conv layers' last inputs, the sliding layers' rings) is copied, ~4 MB for LFM3-1.7B;
+    // full-attention entries before the position are never overwritten, so they are not. restore() takes
+    // a checkpoint of this engine's current sequence, at or before the current position (reset() drops it).
+    struct Checkpoint {
+        int position = -1;
+        std::vector<std::vector<float>> conv;
+        std::vector<std::vector<uint16_t>> keys, values; // sliding layers
+    };
+    Checkpoint checkpoint() const;
+    void restore(const Checkpoint &checkpoint);
+
     // KV cache bytes per position of the full-attention layers (the part that grows with the context),
     // and the fixed bytes of the sliding layers' rings.
     size_t kvBytesPerPosition() const;

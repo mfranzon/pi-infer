@@ -1,0 +1,122 @@
+#include "chat_session.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <stdexcept>
+
+namespace pi {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+double since(Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); }
+
+bool isSpace(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+
+} // namespace
+
+size_t completeUtf8(std::string_view b) {
+    // look back at most 3 bytes for the start of the last sequence
+    for (size_t back = 1; back <= std::min<size_t>(4, b.size()); back++) {
+        const unsigned char c = static_cast<unsigned char>(b[b.size() - back]);
+        if ((c & 0xC0) == 0x80) continue; // continuation byte
+        const size_t need = c < 0x80 ? 1 : (c & 0xE0) == 0xC0 ? 2 : (c & 0xF0) == 0xE0 ? 3 : (c & 0xF8) == 0xF0 ? 4 : 1;
+        return back >= need ? b.size() : b.size() - back;
+    }
+    return b.size();
+}
+
+ChatSession::ChatSession(Lfm3Engine &engine, const Tokenizer &tokenizer, std::vector<int32_t> eos)
+    : engine_(engine), tokenizer_(tokenizer), eos_(std::move(eos)), thinkEnd_(tokenizer.addedTokenId("</think>")) {
+    if (eos_.empty()) throw std::runtime_error("chat: the model has no end token");
+}
+
+void ChatSession::reset() {
+    engine_.reset();
+    sequence_.clear();
+    checkpoint_ = {};
+}
+
+AssistantReply ChatSession::reply(const std::vector<ChatMessage> &messages, const ChatOptions &options,
+    Sampler &sampler, int maxTokens, const std::function<bool(std::string_view, bool)> &onText, Stats *stats) {
+    Stats s;
+    ChatOptions render = options;
+    render.addGenerationPrompt = true;
+    std::vector<int32_t> tokens = tokenizer_.encode(renderChat(messages, render));
+    s.promptTokens = tokens.size();
+    if (tokens.size() >= size_t(engine_.maxContext()))
+        throw std::runtime_error("chat: the conversation (" + std::to_string(tokens.size()) + " tokens) does not fit the " +
+            std::to_string(engine_.maxContext()) + "-token context");
+
+    // keep what the engine already has: all of it, back to the checkpoint, or nothing
+    const size_t common = size_t(std::mismatch(tokens.begin(), tokens.end(), sequence_.begin(), sequence_.end()).first -
+        tokens.begin());
+    if (common == sequence_.size() && common < tokens.size()) {
+        // appending
+    } else if (checkpoint_.position >= 0 && size_t(checkpoint_.position) <= common && size_t(checkpoint_.position) < tokens.size()) {
+        engine_.restore(checkpoint_);
+        sequence_.resize(size_t(checkpoint_.position));
+    } else {
+        engine_.reset();
+        sequence_.clear();
+    }
+    s.reusedTokens = sequence_.size();
+
+    auto start = Clock::now();
+    std::span<const float> logits = engine_.prefill(std::span(tokens).subspan(sequence_.size()));
+    sequence_ = tokens;
+    checkpoint_ = engine_.checkpoint();
+    s.prefillSeconds = since(start);
+
+    // generate; `tokens` grows into the whole sequence (the repetition penalty's history)
+    start = Clock::now();
+    bool thinking = options.enableThinking, atStart = true;
+    std::string pending, text;
+    AssistantReply reply;
+    if (thinking) reply.thinking = "";
+    const auto emit = [&](bool flush) {
+        const size_t n = flush ? pending.size() : completeUtf8(pending);
+        std::string_view piece(pending.data(), n);
+        // like the response template: no newline right after <think>, no whitespace right after </think>
+        if (atStart && thinking && !piece.empty() && piece[0] == '\n') piece.remove_prefix(1);
+        if (atStart && !thinking)
+            while (!piece.empty() && isSpace(piece[0])) piece.remove_prefix(1);
+        bool go = true;
+        if (!piece.empty()) {
+            atStart = false;
+            (thinking ? *reply.thinking : reply.content) += piece;
+            go = onText(piece, thinking);
+        }
+        pending.erase(0, n);
+        return go;
+    };
+    s.finish = Stats::Finish::Length;
+    for (int i = 0; i < maxTokens; i++) {
+        const int32_t next = sampler.sample(logits, tokens);
+        if (std::find(eos_.begin(), eos_.end(), next) != eos_.end()) {
+            s.finish = Stats::Finish::Stop;
+            break;
+        }
+        s.generatedTokens++;
+        tokens.push_back(next);
+        if (thinking && next == thinkEnd_) {
+            emit(true);
+            thinking = false, atStart = true;
+        } else {
+            pending += tokenizer_.tokenBytes(next);
+            if (!emit(false)) {
+                s.finish = Stats::Finish::Cancelled;
+                break;
+            }
+        }
+        if (engine_.position() + 1 >= engine_.maxContext()) break; // Length
+        logits = engine_.decode(next);
+        sequence_.push_back(next);
+    }
+    emit(true);
+    s.generateSeconds = since(start);
+    if (stats) *stats = s;
+    return reply;
+}
+
+} // namespace pi

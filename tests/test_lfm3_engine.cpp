@@ -132,3 +132,31 @@ TEST(lfm3_engine_batches_match_single_tokens) {
     }
     std::filesystem::remove(path);
 }
+
+TEST(lfm3_engine_checkpoint) {
+    const std::string path = writeTinyModel();
+    {
+        const ModelFile model(path);
+        Lfm3Engine::Options options;
+        options.maxContext = 64, options.batch = 4;
+        Lfm3Engine engine(model, options), fresh(model, options);
+        const std::vector<int32_t> a = tokens(9), b = {5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}, c = {40, 41, 42};
+
+        engine.prefill(a, false);
+        const Lfm3Engine::Checkpoint at9 = engine.checkpoint();
+        engine.prefill(b, false); // past the window (5) and the ring (8 slots): overwrites what a left
+        engine.restore(at9);
+        CHECK(engine.position() == 9);
+        const std::span<const float> got = engine.prefill(c);
+        const std::vector<float> resumed(got.begin(), got.end());
+
+        fresh.prefill(a, false);
+        const std::span<const float> want = fresh.prefill(c);
+        CHECK(resumed == std::vector<float>(want.begin(), want.end())); // the same arithmetic: identical
+
+        // a checkpoint ahead of the sequence is refused
+        fresh.reset();
+        CHECK_THROWS(fresh.restore(at9));
+    }
+    std::filesystem::remove(path);
+}

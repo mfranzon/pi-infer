@@ -172,6 +172,34 @@ void Lfm3Engine::reset() {
         if (l.type == Lfm3LayerType::Conv) l.convState.assign(size_t(config_.convKernel - 1) * config_.hiddenSize, 0.0f);
 }
 
+Lfm3Engine::Checkpoint Lfm3Engine::checkpoint() const {
+    Checkpoint c;
+    c.position = position_;
+    const size_t kvDim = size_t(config_.numKvHeads) * config_.headDim;
+    for (const Layer &l : layers_) {
+        if (l.type == Lfm3LayerType::Conv) c.conv.push_back(l.convState);
+        if (l.type != Lfm3LayerType::SlidingAttention) continue;
+        // the slots written so far
+        const size_t used = std::min(size_t(position_), size_t(l.slots)) * kvDim;
+        c.keys.emplace_back(l.keys.get(), l.keys.get() + used);
+        c.values.emplace_back(l.values.get(), l.values.get() + used);
+    }
+    return c;
+}
+
+void Lfm3Engine::restore(const Checkpoint &c) {
+    require(c.position >= 0 && c.position <= position_, "checkpoint is ahead of the sequence");
+    size_t conv = 0, sliding = 0;
+    for (Layer &l : layers_) {
+        if (l.type == Lfm3LayerType::Conv) l.convState = c.conv.at(conv++);
+        if (l.type != Lfm3LayerType::SlidingAttention) continue;
+        std::copy(c.keys.at(sliding).begin(), c.keys.at(sliding).end(), l.keys.get());
+        std::copy(c.values.at(sliding).begin(), c.values.at(sliding).end(), l.values.get());
+        sliding++;
+    }
+    position_ = c.position;
+}
+
 size_t Lfm3Engine::kvBytesPerPosition() const {
     size_t n = 0;
     for (const Layer &l : layers_) n += l.type == Lfm3LayerType::FullAttention;
