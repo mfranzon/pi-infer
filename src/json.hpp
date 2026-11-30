@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-// A small JSON reader: enough for HF config.json, safetensors headers and tokenizer.json.
+// A small JSON reader (enough for HF config.json, safetensors headers and tokenizer.json) and writer.
 namespace pi::json {
 
 struct Error : std::runtime_error {
@@ -58,5 +58,9 @@ private:
 };
 
 Value parse(std::string_view text);
+
+// Compact JSON. Strings are written as UTF-8; bytes that are not valid UTF-8 become U+FFFD.
+std::string serialize(const Value &value);
+std::string quote(std::string_view text); // a JSON string literal
 
 } // namespace pi::json

@@ -101,6 +101,18 @@ uv run --with "transformers==5.20.1" --with jinja2 python -I tools/gen-chat-fixt
 tools/bench.sh pi2          # dllama's benchmark (pi-engine pi/bench.sh) on a Pi: sync, build, run, summary
 ```
 
+## API
+
+```sh
+./build/pim-serve models/lfm3-1.7b-q4.pim          # http://127.0.0.1:9990/v1; --host 0.0.0.0 --port N --api-key KEY
+curl -s localhost:9990/v1/chat/completions -d '{"messages": [{"role": "user", "content": "Hi"}], "stream": true}'
+```
+
+OpenAI chat completions (`src/openai_api.hpp` lists what is read and what is ignored): plain or streamed, thinking
+in `reasoning_content` (`--think-inline` for `<think>` in the content), `reasoning_effort: "none"` or
+`chat_template_kwargs.enable_thinking: false` to switch it off. One request at a time; a request that extends the
+previous conversation only prefills what is new. No tools yet.
+
 ## Machine limits
 
 ```sh

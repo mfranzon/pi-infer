@@ -48,3 +48,14 @@ TEST(json_errors) {
     CHECK_THROWS(parse("{}")["a"]);
     CHECK_THROWS(parse("1").asString());
 }
+
+TEST(json_serialize) {
+    using pi::json::Value;
+    const Value v = Value::object({{"a", Value::number(1)}, {"b", Value::number(0.5)}, {"c", Value::string("x\"\\\n\x01é")},
+        {"d", Value::array({Value(), Value::boolean(true)})}, {"e", Value::number(-3e20)}});
+    const std::string s = pi::json::serialize(v);
+    CHECK(s == "{\"a\":1,\"b\":0.5,\"c\":\"x\\\"\\\\\\n\\u0001é\",\"d\":[null,true],\"e\":-3e+20}");
+    CHECK(pi::json::serialize(pi::json::parse(s)) == s); // round trip
+    CHECK(pi::json::quote("ok\xff\xc3") == "\"ok\\ufffd\\ufffd\""); // invalid and truncated UTF-8
+    CHECK(pi::json::quote("\xed\xa0\x80") == "\"\\ufffd\\ufffd\\ufffd\""); // a surrogate is not UTF-8
+}

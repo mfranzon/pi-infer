@@ -14,6 +14,10 @@
 // prefilled. The template drops earlier turns' thinking, so a new turn usually differs from what was
 // generated right where the previous reply began: the engine is checkpointed at the end of every prompt and
 // goes back there. Callers pass the full conversation each time (as an HTTP API receives it).
+//
+// One departure from HF generate(): the think tags are never sampled where the format has no place for
+// them, <think> never (the prompt opens the block) and </think> only while thinking. With thinking off the
+// 1.7B model otherwise sometimes ends an answer with a stray </think> and starts it again.
 namespace pi {
 
 class ChatSession {
@@ -40,7 +44,7 @@ private:
     Lfm3Engine &engine_;
     const Tokenizer &tokenizer_;
     std::vector<int32_t> eos_;
-    int32_t thinkEnd_;
+    int32_t thinkStart_, thinkEnd_;
     std::vector<int32_t> sequence_; // the tokens the engine has processed, in order
     Lfm3Engine::Checkpoint checkpoint_;
 };

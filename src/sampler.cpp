@@ -49,7 +49,7 @@ double Sampler::uniform() {
     return double(z >> 11) * 0x1.0p-53;
 }
 
-size_t Sampler::distribution(std::span<const float> logits, std::span<const int32_t> history) {
+size_t Sampler::distribution(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned) {
     const size_t vocab = logits.size();
     if (vocab == 0) throw std::runtime_error("sampler: no logits");
     scores_.assign(logits.begin(), logits.end());
@@ -62,6 +62,8 @@ size_t Sampler::distribution(std::span<const float> logits, std::span<const int3
             scores_[size_t(t)] = s < 0 ? s * params_.repetitionPenalty : s / params_.repetitionPenalty;
         }
     }
+    for (int32_t t : banned)
+        if (t >= 0 && size_t(t) < vocab) scores_[size_t(t)] = -INFINITY;
     if (params_.temperature == 0.0f) {
         order_.assign(1, int32_t(std::max_element(scores_.begin(), scores_.end()) - scores_.begin()));
         probs_.assign(1, 1.0);
@@ -128,15 +130,16 @@ size_t Sampler::distribution(std::span<const float> logits, std::span<const int3
     return n;
 }
 
-std::vector<double> Sampler::probabilities(std::span<const float> logits, std::span<const int32_t> history) {
-    const size_t n = distribution(logits, history);
+std::vector<double> Sampler::probabilities(std::span<const float> logits, std::span<const int32_t> history,
+    std::span<const int32_t> banned) {
+    const size_t n = distribution(logits, history, banned);
     std::vector<double> out(logits.size(), 0.0);
     for (size_t i = 0; i < n; i++) out[size_t(order_[i])] = probs_[i];
     return out;
 }
 
-int32_t Sampler::sample(std::span<const float> logits, std::span<const int32_t> history) {
-    const size_t n = distribution(logits, history);
+int32_t Sampler::sample(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned) {
+    const size_t n = distribution(logits, history, banned);
     double u = uniform();
     for (size_t i = 0; i < n; i++) {
         if (u < probs_[i]) return order_[i];

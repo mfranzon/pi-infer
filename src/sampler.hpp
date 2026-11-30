@@ -35,15 +35,17 @@ public:
 
     const SamplingParams &params() const { return params_; }
 
-    // The next token after `history` (every token so far, for the repetition penalty).
-    int32_t sample(std::span<const float> logits, std::span<const int32_t> history);
+    // The next token after `history` (every token so far, for the repetition penalty). `banned` tokens are
+    // never chosen.
+    int32_t sample(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned = {});
 
     // The distribution sample() draws from, over the whole vocabulary (greedy: all on the argmax).
-    std::vector<double> probabilities(std::span<const float> logits, std::span<const int32_t> history);
+    std::vector<double> probabilities(std::span<const float> logits, std::span<const int32_t> history,
+        std::span<const int32_t> banned = {});
 
 private:
     // Ranks the candidates into order_ / probs_ (best first); returns how many there are.
-    size_t distribution(std::span<const float> logits, std::span<const int32_t> history);
+    size_t distribution(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned);
     double uniform(); // [0, 1)
 
     SamplingParams params_;

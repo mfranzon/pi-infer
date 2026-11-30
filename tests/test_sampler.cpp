@@ -38,6 +38,12 @@ TEST(sampler_greedy_and_penalty) {
     const std::vector<float> negative = {-1.0f, -1.5f};
     const std::vector<int32_t> seen0 = {0};
     CHECK(penalized.sample(negative, seen0) == 1);
+    // banned tokens are never chosen, greedy or not
+    const std::vector<int32_t> ban1 = {1};
+    CHECK(greedy.sample(logits, {}, ban1) == 2);
+    Sampler hot(params(5, 0, 1, 1));
+    for (int i = 0; i < 200; i++) CHECK(hot.sample(logits, {}, ban1) != 1);
+    CHECK(hot.probabilities(logits, {}, ban1)[1] == 0);
 }
 
 static std::map<int32_t, double> frequencies(Sampler &s, const std::vector<float> &logits, int draws) {

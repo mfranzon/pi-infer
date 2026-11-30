@@ -56,8 +56,12 @@ struct GenerationFlags {
 
 // "greedy", or the settings and seed (to repeat a run).
 inline std::string describe(const SamplingParams &p) {
-    if (p.temperature == 0) return "greedy";
     char line[200];
+    if (p.temperature == 0) {
+        if (p.repetitionPenalty == 1) return "greedy";
+        std::snprintf(line, sizeof line, "greedy, repetition penalty %g", double(p.repetitionPenalty));
+        return line;
+    }
     std::snprintf(line, sizeof line, "temperature %g, top-k %d, top-p %g, repetition penalty %g, seed %llu",
         double(p.temperature), p.topK, double(p.topP), double(p.repetitionPenalty), (unsigned long long)p.seed);
     return line;

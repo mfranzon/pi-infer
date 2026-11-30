@@ -223,8 +223,30 @@ ending in `\` continues.
   logits identical to a fresh run; scripted conversations on the Mac and pi2 (11.6–12 tok/s): with thinking
   off a turn reuses everything before it; with thinking on, everything up to the previous reply.
 
-**6.4 HTTP API** compatible with what Local Office already speaks to dllama-api (chat completions,
-streaming). One request at a time first.
+**6.4 HTTP API.** ✅ `pim-serve <model.pim> [--host A] [--port N] [--api-key K] [--think-inline]`: OpenAI chat
+completions over a small HTTP/1.1 server of our own (`src/http.hpp`, POSIX sockets, one request at a time,
+`Connection: close`), `src/openai_api.hpp` for the protocol. Default 127.0.0.1:9990 (dllama-api's port).
+- Routes: `GET /v1/models` (the file name as id, `max_model_len` = the context), `POST /v1/chat/completions`
+  (plain, or server-sent events with `stream`, `[DONE]` at the end, usage with `stream_options.include_usage`),
+  `GET /health`, CORS preflight. Errors are OpenAI-style JSON with a status (dllama-api drops the connection).
+- Read: messages, max_tokens / max_completion_tokens, temperature, top_p, top_k, repetition_penalty, seed
+  (absent: the model's defaults). Thinking off by `reasoning_effort: "none"`, `chat_template_kwargs.enable_thinking`
+  or a top-level `enable_thinking`. Thinking comes back in `reasoning_content` (as llama-server and vLLM send it;
+  `--think-inline` puts it in content as `<think>…</think>`, as dllama-api does).
+- `response_format` json_object / json_schema is asked for in words at the end of the last user message (what
+  Local Office does for dllama): not enforced. Ignored and logged: tools, tool_choice, stop. Tool turns and
+  images are refused with 400.
+- Requests that extend the conversation reuse the engine's work (`ChatSession`, 6.3); a client that disconnects
+  stops its stream. The think tags are not sampled where they cannot belong (`<think>` never, `</think>` only
+  while thinking): with thinking off the 1.7B model otherwise sometimes answers twice around a stray `</think>`.
+- Local Office (its own `models.external` + `probe`, unmodified) takes it as an OpenAI-compatible server:
+  chat, stream, think_off (`reasoning_effort`), json_schema; context 32768. Not vision, not tools. Checked on
+  the Mac and on pi2 through an SSH tunnel (Local Office only talks to localhost); 12 tok/s on pi2. Also
+  checked with the `openai` Python client: plain, streamed with usage, cached tokens reported on a follow-up turn.
+
+**6.5 Tool calling** (next): LFM3's template renders `tools` into the system prompt and replies
+`<tool_call><function=name><parameter=k>v</parameter></function></tool_call>`; render tools and tool turns,
+parse calls into `tool_calls` (streamed by index, as Local Office's agent loop accumulates them).
 
 ## Milestone 7: several Pis
 

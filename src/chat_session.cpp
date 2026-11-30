@@ -27,7 +27,8 @@ size_t completeUtf8(std::string_view b) {
 }
 
 ChatSession::ChatSession(Lfm3Engine &engine, const Tokenizer &tokenizer, std::vector<int32_t> eos)
-    : engine_(engine), tokenizer_(tokenizer), eos_(std::move(eos)), thinkEnd_(tokenizer.addedTokenId("</think>")) {
+    : engine_(engine), tokenizer_(tokenizer), eos_(std::move(eos)), thinkStart_(tokenizer.addedTokenId("<think>")),
+      thinkEnd_(tokenizer.addedTokenId("</think>")) {
     if (eos_.empty()) throw std::runtime_error("chat: the model has no end token");
 }
 
@@ -92,7 +93,8 @@ AssistantReply ChatSession::reply(const std::vector<ChatMessage> &messages, cons
     };
     s.finish = Stats::Finish::Length;
     for (int i = 0; i < maxTokens; i++) {
-        const int32_t next = sampler.sample(logits, tokens);
+        const int32_t whileThinking[] = {thinkStart_}, otherwise[] = {thinkStart_, thinkEnd_};
+        const int32_t next = sampler.sample(logits, tokens, thinking ? std::span<const int32_t>(whileThinking) : otherwise);
         if (std::find(eos_.begin(), eos_.end(), next) != eos_.end()) {
             s.finish = Stats::Finish::Stop;
             break;

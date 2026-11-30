@@ -1,6 +1,7 @@
 #include "json.hpp"
 
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 
 namespace pi::json {
@@ -329,6 +330,116 @@ private:
 
 Value parse(std::string_view text) {
     return Parser(text).document();
+}
+
+} // namespace pi::json
+
+namespace pi::json {
+
+namespace {
+
+// Valid UTF-8 sequence length at s[i], or 0.
+size_t utf8Length(std::string_view s, size_t i) {
+    const unsigned char c = static_cast<unsigned char>(s[i]);
+    size_t n;
+    uint32_t cp;
+    if (c < 0x80) return 1;
+    if ((c & 0xE0) == 0xC0) n = 2, cp = c & 0x1F;
+    else if ((c & 0xF0) == 0xE0) n = 3, cp = c & 0x0F;
+    else if ((c & 0xF8) == 0xF0) n = 4, cp = c & 0x07;
+    else return 0;
+    if (i + n > s.size()) return 0;
+    for (size_t k = 1; k < n; k++) {
+        const unsigned char d = static_cast<unsigned char>(s[i + k]);
+        if ((d & 0xC0) != 0x80) return 0;
+        cp = (cp << 6) | (d & 0x3F);
+    }
+    const uint32_t min = n == 2 ? 0x80 : n == 3 ? 0x800 : 0x10000;
+    if (cp < min || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return 0;
+    return n;
+}
+
+void write(const Value &v, std::string &out) {
+    switch (v.type()) {
+    case Value::Type::Null: out += "null"; break;
+    case Value::Type::Bool: out += v.asBool() ? "true" : "false"; break;
+    case Value::Type::Number: {
+        const double d = v.asNumber();
+        char buf[32];
+        if (!std::isfinite(d)) out += "null";
+        else if (d == std::floor(d) && std::fabs(d) < 9.007199254740992e15) std::snprintf(buf, sizeof buf, "%.0f", d), out += buf;
+        else std::snprintf(buf, sizeof buf, "%.17g", d), out += buf;
+        break;
+    }
+    case Value::Type::String: out += quote(v.asString()); break;
+    case Value::Type::Array: {
+        out += '[';
+        bool first = true;
+        for (const Value &e : v.asArray()) {
+            if (!first) out += ',';
+            first = false;
+            write(e, out);
+        }
+        out += ']';
+        break;
+    }
+    case Value::Type::Object: {
+        out += '{';
+        bool first = true;
+        for (const auto &[key, e] : v.asObject()) {
+            if (!first) out += ',';
+            first = false;
+            out += quote(key);
+            out += ':';
+            write(e, out);
+        }
+        out += '}';
+        break;
+    }
+    }
+}
+
+} // namespace
+
+std::string quote(std::string_view s) {
+    std::string out = "\"";
+    for (size_t i = 0; i < s.size();) {
+        const char c = s[i];
+        const size_t n = utf8Length(s, i);
+        if (n == 0) {
+            out += "\\ufffd"; // not UTF-8: the replacement character
+            i++;
+            continue;
+        }
+        if (n > 1) {
+            out.append(s, i, n);
+            i += n;
+            continue;
+        }
+        switch (c) {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        default:
+            if (static_cast<unsigned char>(c) < 0x20) {
+                char buf[8];
+                std::snprintf(buf, sizeof buf, "\\u%04x", c);
+                out += buf;
+            } else out += c;
+        }
+        i++;
+    }
+    return out + "\"";
+}
+
+std::string serialize(const Value &v) {
+    std::string out;
+    write(v, out);
+    return out;
 }
 
 } // namespace pi::json
