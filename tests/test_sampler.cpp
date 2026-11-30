@@ -1,0 +1,112 @@
+#include "sampler.hpp"
+#include "test.hpp"
+
+#include <cmath>
+#include <fstream>
+#include <map>
+#include <sstream>
+
+using namespace pi;
+
+static SamplingParams params(float temperature, int topK, float topP, float penalty, uint64_t seed = 1) {
+    SamplingParams p;
+    p.temperature = temperature, p.topK = topK, p.topP = topP, p.repetitionPenalty = penalty, p.seed = seed;
+    return p;
+}
+
+TEST(sampler_generation_config) {
+    const SamplingParams p = SamplingParams::fromGenerationConfig(json::parse(
+        R"({"do_sample": true, "eos_token_id": [124900], "repetition_penalty": 1.1, "temperature": 0.1, "top_k": 50})"));
+    CHECK(p.temperature == 0.1f && p.topK == 50 && p.topP == 1.0f && p.repetitionPenalty == 1.1f);
+    CHECK(SamplingParams::fromGenerationConfig(json::parse(R"({"temperature": 0.7})")).temperature == 0.0f); // greedy
+    CHECK(eosTokens(json::parse(R"({"eos_token_id": [7, 9]})")) == std::vector<int32_t>({7, 9}));
+    CHECK(eosTokens(json::parse(R"({"eos_token_id": 3})")) == std::vector<int32_t>({3}));
+    CHECK(eosTokens(json::parse("{}")).empty());
+    CHECK_THROWS(Sampler(params(-1, 0, 1, 1)));
+    CHECK_THROWS(Sampler(params(1, 0, 0, 1)));
+}
+
+TEST(sampler_greedy_and_penalty) {
+    Sampler greedy(params(0, 0, 1, 1));
+    const std::vector<float> logits = {1.0f, 3.0f, 2.9f, -1.0f};
+    CHECK(greedy.sample(logits, {}) == 1);
+    // penalty 2: token 1 (3.0) becomes 1.5, so token 2 wins; seen twice it is still penalized once
+    Sampler penalized(params(0, 0, 1, 2));
+    const std::vector<int32_t> history = {1, 1};
+    CHECK(penalized.sample(logits, history) == 2);
+    // a negative logit is multiplied: -1 * 2 = -2, never raised
+    const std::vector<float> negative = {-1.0f, -1.5f};
+    const std::vector<int32_t> seen0 = {0};
+    CHECK(penalized.sample(negative, seen0) == 1);
+}
+
+static std::map<int32_t, double> frequencies(Sampler &s, const std::vector<float> &logits, int draws) {
+    std::map<int32_t, double> f;
+    for (int i = 0; i < draws; i++) f[s.sample(logits, {})] += 1.0 / draws;
+    return f;
+}
+
+TEST(sampler_distribution) {
+    const std::vector<float> logits = {0.0f, std::log(2.0f), std::log(3.0f), std::log(4.0f)}; // p = 0.1 .. 0.4
+    Sampler all(params(1, 0, 1, 1));
+    std::map<int32_t, double> f = frequencies(all, logits, 100000);
+    for (int32_t t = 0; t < 4; t++) CHECK(std::fabs(f[t] - 0.1 * (t + 1)) < 0.006);
+
+    // top-k 2: tokens 3 and 2, renormalized to 4/7 and 3/7
+    Sampler topK(params(1, 2, 1, 1));
+    f = frequencies(topK, logits, 100000);
+    CHECK(f.size() == 2 && std::fabs(f[3] - 4.0 / 7) < 0.006 && std::fabs(f[2] - 3.0 / 7) < 0.006);
+
+    // top-p 0.65: the tail 0.1 + 0.2 = 0.3 <= 0.35 goes, 0.6 > 0.35 stays: tokens 3 and 2
+    Sampler topP(params(1, 0, 0.65f, 1));
+    f = frequencies(topP, logits, 20000);
+    CHECK(f.size() == 2 && f.count(3) && f.count(2));
+    // top-p 0.3: only the best token survives
+    Sampler tiny(params(1, 0, 0.3f, 1));
+    CHECK(frequencies(tiny, logits, 1000).size() == 1);
+
+    // temperature 0.5 squares the odds: p ~ 1, 4, 9, 16 (/30)
+    Sampler cold(params(0.5f, 0, 1, 1));
+    f = frequencies(cold, logits, 100000);
+    CHECK(std::fabs(f[3] - 16.0 / 30) < 0.006 && std::fabs(f[0] - 1.0 / 30) < 0.003);
+}
+
+TEST(sampler_seeded) {
+    std::vector<float> logits(1000);
+    for (size_t i = 0; i < logits.size(); i++) logits[i] = float(i % 17) * 0.1f;
+    Sampler a(params(1, 40, 0.9f, 1.1f, 42)), b(params(1, 40, 0.9f, 1.1f, 42)), c(params(1, 40, 0.9f, 1.1f, 43));
+    std::vector<int32_t> ha, hb, hc;
+    for (int i = 0; i < 50; i++) {
+        ha.push_back(a.sample(logits, ha));
+        hb.push_back(b.sample(logits, hb));
+        hc.push_back(c.sample(logits, hc));
+    }
+    CHECK(ha == hb && ha != hc);
+}
+
+// Against HF transformers' logits processors (tests/data/sampler.json, tools/gen-sampler-fixtures.py).
+TEST(sampler_matches_hf) {
+    std::ifstream in("tests/data/sampler.json");
+    std::stringstream text;
+    text << in.rdbuf();
+    const json::Value fixtures = json::parse(text.str());
+    size_t cases = 0;
+    for (const json::Value &c : fixtures["cases"].asArray()) {
+        Sampler s(params(float(c["temperature"].asNumber()), int(c["top_k"].asInt()), float(c["top_p"].asNumber()),
+            float(c["repetition_penalty"].asNumber())));
+        std::vector<float> logits;
+        for (const json::Value &v : c["logits"].asArray()) logits.push_back(float(v.asNumber()));
+        std::vector<int32_t> history;
+        for (const json::Value &v : c["history"].asArray()) history.push_back(int32_t(v.asInt()));
+        const std::vector<double> got = s.probabilities(logits, history);
+        const json::Value::Array &want = c["probs"].asArray();
+        CHECK(got.size() == want.size());
+        for (size_t i = 0; i < got.size(); i++) {
+            const double w = want[i].asNumber();
+            CHECK((w == 0) == (got[i] == 0)); // the same candidates survive
+            CHECK(std::fabs(got[i] - w) <= 1e-5 * std::max(w, 1e-3));
+        }
+        cases++;
+    }
+    CHECK(cases == 18);
+}

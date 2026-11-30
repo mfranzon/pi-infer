@@ -178,11 +178,28 @@ activations: int8 per block of 32, as dllama's q80, adding ~0.002 nats on the ch
 
 ## Milestone 6: usable
 
-- Sampling: temperature, top-k, top-p, repetition penalty, defaults from `generation_config.json`; seeded.
-- Chat formatting: render LFM3's ChatML (system / user / assistant, thinking on or off) from the embedded
-  `chat_template.jinja` behaviour, checked against HF `apply_chat_template` output. Tools later.
-- CLI chat, then an HTTP API compatible with what Local Office already speaks to dllama-api (chat
-  completions, streaming). One request at a time first.
+**6.1 Sampling.** ✅ `src/sampler.hpp`: HF generate()'s processors in its order: repetition penalty over every
+token so far (prompt included; a seen token's logit divided by it, multiplied if negative), temperature, top-k
+(keeping every tie of the k-th, as HF does), top-p, then a draw from a seeded splitmix64, so a seed gives the
+same text on every machine. Defaults from the embedded `generation_config.json` (LFM3: temperature 0.1,
+top-k 50, repetition penalty 1.1), stop at its `eos_token_id`; `pim-run --greedy | --temperature | --top-k |
+--top-p | --repetition-penalty | --seed`, the seed printed after every run.
+- Checked against transformers' own logits processors (`tests/data/sampler.json`, `tools/gen-sampler-fixtures.py`):
+  18 cases over 6 settings, the same surviving tokens and probabilities within 1e-5. Which tokens of an exact
+  tie at the top-p boundary survive is unspecified in HF (torch's sort); the fixtures avoid such ties there.
+- Cost per token on pi2 (decode 11.6 tok/s greedy): LFM3's defaults ~0 (top-k by a one-pass heap); top-p over
+  the full vocabulary ~2% (tokens at or below (1 − top_p) / n are a tail HF drops anyway, so only the rest
+  is sorted). A full sort of the 128K logits had cost 14%.
+
+**6.2 Chat formatting.** Render LFM3's ChatML (system / user / assistant, thinking on or off) as
+`chat_template.jinja` does, checked against HF `apply_chat_template` output. The template's generation
+prompt ends in `<think>` (thinking on) or `<think></think>`; `pim-run --chat` leaves it to the model today.
+Earlier turns keep only the final answer (their thinking is dropped). Tools later.
+
+**6.3 CLI chat.** Multi-turn, reusing the KV cache of the conversation so far; streaming output.
+
+**6.4 HTTP API** compatible with what Local Office already speaks to dllama-api (chat completions,
+streaming). One request at a time first.
 
 ## Milestone 7: several Pis
 

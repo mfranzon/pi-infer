@@ -55,6 +55,7 @@ HF `tokenizers` itself, so they follow its Unicode version.
 make check-tokenizer        # ~3000 texts against HF output; TOKENIZER=... to point elsewhere
 
 # Regenerating (needs uv):
+uv run --with torch --with "transformers==5.20.1" python -I tools/gen-sampler-fixtures.py > tests/data/sampler.json
 uv run --with tokenizers python -I tools/gen-unicode-tables.py path/to/tokenizer.json > src/unicode_tables.cpp
 uv run --with tokenizers python -I tools/gen-tokenizer-fixtures.py path/to/LFM3-1.7B > tests/data/lfm3-tokenizer.json
 ```
@@ -80,7 +81,9 @@ uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-refer
 #   --tokens N --threads N (decode) --prefill-threads N --batch N (prompt tokens per pass; 1: one at a time) --context N
 ```
 
-The fast engine (`src/lfm3_engine.hpp`): q4 / q8 matrices through the kernels, f16 KV cache, greedy. The prompt
+The fast engine (`src/lfm3_engine.hpp`): q4 / q8 matrices through the kernels, f16 KV cache. Sampling
+(`src/sampler.hpp`, as HF generate() does it) defaults to the model's `generation_config.json`;
+`--greedy`, `--temperature T`, `--top-k K`, `--top-p P`, `--repetition-penalty R`, `--seed S` override it. The prompt
 is prefilled in batches (compute-bound, 4 threads), the answer decoded a token at a time (memory-bound, 3
 threads). On a Pi 5: ~85 tok/s prompt, ~11.7 tok/s answer.
 

@@ -11,7 +11,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 host=${1:-}
 model=${2:-models/lfm3-1.7b-q4.pim}
-run='./build/pim-run "$0" "$(cat tests/data/bench-prompt.txt)" --steps 600 | tail -7; vcgencmd get_throttled 2>/dev/null || true'
+run='./build/pim-run "$0" "$(cat tests/data/bench-prompt.txt)" --steps 600 --greedy | tail -7; vcgencmd get_throttled 2>/dev/null || true'
 if [ -z "$host" ]; then
     make -s build/pim-run
     bash -c "$run" "$model"
