@@ -1,13 +1,16 @@
-# (modeling_lfm3.py needs transformers newer than the 5.12.1 in config.json.)
-# Writes tests/data/lfm3-reference.json: what Hugging Face transformers computes in float32 for a few
-# prompts, for `pim-reference --check` to compare against. Needs ~8 GB of RAM, so it runs on the dev
-# machine; the check itself runs anywhere, the Pi included.
+# Writes tests/data/<model>-reference.json: what Hugging Face transformers computes in float32 for a few
+# prompts, for `pim-reference --check` to compare against. Needs 4 bytes per weight of RAM (~8 GB for LFM3,
+# ~16 GB for Qwen3-4B), so it runs on the dev machine; the check runs wherever the model file fits.
+# (modeling_lfm3.py needs transformers newer than the 5.12.1 in its config.json.)
 #
-#   uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-reference.py <hf-model-folder> \
-#       > tests/data/lfm3-reference.json
+#   uv run --with torch --with "transformers==5.20.1" python -I tools/gen-reference.py <hf-model-folder> \
+#       LiquidAI/LFM3-1.7B > tests/data/lfm3-reference.json
+#   uv run --with torch --with "transformers==5.20.1" python -I tools/gen-reference.py <hf-model-folder> \
+#       Qwen/Qwen3-4B > tests/data/qwen3-reference.json
 #
 # Per prompt: the input ids (from HF's tokenizer), and at some positions the logits of the HF top-k
-# tokens plus a fixed set of other tokens, and the log-sum-exp over the whole vocabulary. For the first
+# tokens plus a fixed set of other tokens (some near the end of the vocabulary, which for Qwen are padding
+# rows no tokenizer id reaches), and the log-sum-exp over the whole vocabulary. For the first
 # prompt also a greedy continuation, and each layer's output at the last position (first values and
 # RMS) to find where a mismatch starts.
 
@@ -17,7 +20,7 @@ import sys
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-folder = sys.argv[1]
+folder, name = sys.argv[1], sys.argv[2]
 torch.manual_seed(0)
 tok = AutoTokenizer.from_pretrained(folder, trust_remote_code=True)
 model = AutoModelForCausalLM.from_pretrained(
@@ -39,7 +42,9 @@ PROMPTS = [
     LONG,
 ]
 TOP_K = 16
-FIXED_IDS = [0, 1, 2, 10, 100, 1000, 5000, 20000, 50000, 90000, 124000, 124899, 124900, 125032, 126000, 127999]
+VOCAB = model.config.vocab_size
+FIXED_IDS = sorted({i for i in [0, 1, 2, 10, 100, 1000, 5000, 20000, 50000, 90000, len(tok) - 1, len(tok),
+                                VOCAB - 1000, VOCAB - 1] if 0 <= i < VOCAB})
 GREEDY_TOKENS = 12
 
 
@@ -80,5 +85,5 @@ with torch.no_grad():
 
 for h in hooks:
     h.remove()
-json.dump({"model": "LiquidAI/LFM3-1.7B", "dtype": "float32", "cases": cases}, sys.stdout)
+json.dump({"model": name, "dtype": "float32", "cases": cases}, sys.stdout)
 sys.stdout.write("\n")

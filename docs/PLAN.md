@@ -339,9 +339,11 @@ engine already does, so the kernels, thread pool, sampler and JSON grammar carry
   reference against HF run on the Mac only; on the Pi the q4 engine is checked against the q4 reference.
 - HF transformers in f32 needs ~16 GB to produce the reference fixtures: fits the Mac's 24 GB, nothing else.
 
-**8.0 Model files and the generic parts.** Download, convert to bf16 and q4 (`pim-convert` is model-agnostic),
-check `pim-inspect --verify`. Confirm the config (tied head, no bias, RoPE scaling none) and that every matrix
-dimension is a multiple of 32 × 4 for the q4 layout.
+**8.0 Model files and the generic parts.** ✅ `pim-convert` needed one change: Qwen3 has no
+`chat_template.jinja`, so the string `chat_template` of `tokenizer_config.json` is embedded under that name, and
+`pim-inspect --verify` checks it against that string. 398 tensors: bf16 8.06 GB, q4 2.27 GB (worst q4 RMS error
+0.101, as LFM3); both verify against the safetensors. The config is as expected (tied head, no bias, no sliding
+window, plain RoPE θ 1e6) and every matrix is a multiple of 32 columns × 4 rows (2560, 4096, 1024, 9728, 151 936).
 
 **8.1 Tokenizer.** ✅ Qwen's `tokenizer.json` differs from LFM3's in two places, both now handled:
 - an **NFC normalizer** (`unicode::nfc`, `src/nfc_tables.cpp` from `tools/gen-nfc-tables.py`). HF `tokenizers`
@@ -358,10 +360,14 @@ Check: `gen-tokenizer-fixtures.py` on Qwen3 (3065 texts, 992 of which NFC change
 tokens and the embedding 151 936 rows (the padding ids must never be sampled), and the chat template is in
 `tokenizer_config.json`, not `chat_template.jinja` (8.0 / 8.5 embed it).
 
-**8.2 f32 reference.** `src/qwen3.hpp` (`Qwen3Reference`): one token at a time, double accumulation, weights
-widened from the file, the same shape as `Lfm3Reference`. `tools/gen-qwen3-reference.py` and `make
-check-reference MODEL=...`: logits within ~3e-4 of HF transformers f32 on 3 prompts, greedy identical. Mac only
-(bf16 file); on a Pi the reference runs on the q4 file for 8.3's checks.
+**8.2 f32 reference.** ✅ `src/qwen3.hpp` (`Qwen3Reference`), the same shape as `Lfm3Reference`; both now
+implement `ReferenceModel` (`src/model.hpp`, `createReference` picks by `model_type`) on shared f32 helpers
+(`src/reference_ops.hpp`), so `pim-reference` and `pim-quality` take either model. `tools/gen-reference.py
+<folder> <name>` replaces the LFM3-only script. Check: `make check-reference MODEL=models/qwen3-4b-bf16.pim
+REFERENCE=tests/data/qwen3-reference.json`: 3 prompts (15, 17, 388 tokens), max logit difference 2.38e-4
+(tolerance 2e-3), every layer's output within tolerance and the greedy continuations identical to HF f32; 2.3
+tokens/s, 3 min on the Mac. LFM3's check is unchanged by the refactor (2.98e-4). Mac only: the bf16 file is
+8 GB; on a Pi the reference runs on the q4 file for 8.3's checks.
 
 **8.3 Engine, and one engine interface.** `src/qwen3_engine.hpp` (`Qwen3Engine`), reusing kernels and the
 attention code. To keep the tools model-agnostic, an `Engine` interface (`decode`, `prefill`, `evaluate`,

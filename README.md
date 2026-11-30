@@ -47,30 +47,37 @@ the tokens are known in advance (the text, the chat's prompt).
 ## Tokenizer
 
 Byte-level BPE read from the HF `tokenizer.json`, same ids as HF `tokenizers` (`src/tokenizer.hpp`). The split
-regex is matched by hand, not by a regex engine; its Unicode classes (`src/unicode_tables.cpp`) are read out of
-HF `tokenizers` itself, so they follow its Unicode version.
+regex is matched by hand, not by a regex engine; its Unicode classes (`src/unicode_tables.cpp`) and Qwen's NFC
+normalizer (`src/nfc_tables.cpp`) are read out of HF `tokenizers` itself, so they follow its Unicode version.
 
 ```sh
 ./build/pim-tokenize models/lfm3-1.7b-bf16.pim "Hello, world"     # or a tokenizer.json
 make check-tokenizer        # ~3000 texts against HF output; TOKENIZER=... to point elsewhere
+make check-tokenizer TOKENIZER=models/qwen3-4b-q4.pim TOKENIZER_FIXTURES=tests/data/qwen3-tokenizer.json
 
 # Regenerating (needs uv):
 uv run --with tokenizers python -I tools/gen-unicode-tables.py path/to/tokenizer.json > src/unicode_tables.cpp
-uv run --with tokenizers python -I tools/gen-tokenizer-fixtures.py path/to/LFM3-1.7B > tests/data/lfm3-tokenizer.json
+uv run --with tokenizers python -I tools/gen-nfc-tables.py > src/nfc_tables.cpp      # Qwen's NFC normalizer
+uv run --with tokenizers python -I tools/gen-tokenizer-fixtures.py path/to/LFM3-1.7B LiquidAI/LFM3-1.7B > tests/data/lfm3-tokenizer.json
+uv run --with tokenizers python -I tools/gen-tokenizer-fixtures.py path/to/Qwen3-4B Qwen/Qwen3-4B > tests/data/qwen3-tokenizer.json
 ```
 
 ## Reference forward pass
 
-`src/lfm3.hpp`: LFM3 in plain f32, one token at a time, weights widened from the `.pim` (bf16 → f32 is exact),
-double accumulation. It is the yardstick for the fast kernels, not the engine: ~6 tokens/s on an M-series Mac.
+`src/lfm3.hpp`, `src/qwen3.hpp` (behind `ReferenceModel`, `src/model.hpp`): the model in plain f32, one token at
+a time, weights widened from the `.pim` (bf16 → f32 is exact), double accumulation. It is the yardstick for the
+fast kernels, not the engine: ~6 tokens/s for LFM3 on an M-series Mac.
 
 ```sh
 ./build/pim-reference models/lfm3-1.7b-bf16.pim $'<|startoftext|><|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n'
 make check-reference        # 3 prompts (one past the 256 sliding window) against HF transformers f32
+make check-reference MODEL=models/qwen3-4b-bf16.pim REFERENCE=tests/data/qwen3-reference.json
 
-# Regenerating needs ~8 GB of RAM (the dev machine, not a Pi):
-uv run --with torch --with "transformers==5.20.1" python -I tools/gen-lfm3-reference.py path/to/LFM3-1.7B \
-    > tests/data/lfm3-reference.json
+# Regenerating needs 4 bytes of RAM per weight, ~8 GB for LFM3 and ~16 GB for Qwen3-4B (the dev machine):
+uv run --with torch --with "transformers==5.20.1" python -I tools/gen-reference.py path/to/LFM3-1.7B \
+    LiquidAI/LFM3-1.7B > tests/data/lfm3-reference.json
+uv run --with torch --with "transformers==5.20.1" python -I tools/gen-reference.py path/to/Qwen3-4B \
+    Qwen/Qwen3-4B > tests/data/qwen3-reference.json
 ```
 
 ## Running

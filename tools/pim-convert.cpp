@@ -5,7 +5,8 @@
 // default the same; vectors and other small tensors are always f32. q8 and q4 are the packed block
 // formats of src/quant.hpp; --q4-scale picks how q4 scales are chosen (default bestfit, maxabs is q4_0).
 // config.json and tokenizer.json are required; the tokenizer is loaded once to reject one this engine
-// would tokenize differently from HF.
+// would tokenize differently from HF. A model without chat_template.jinja whose tokenizer_config.json holds
+// the template as a string (Qwen3) gets it embedded as chat_template.jinja.
 
 #include "json.hpp"
 #include "model_file.hpp"
@@ -77,6 +78,15 @@ int main(int argc, char **argv) {
         for (const char *name : kEmbeddedFiles) {
             const std::filesystem::path p = std::filesystem::path(folder) / name;
             if (files.size() < 2 || std::filesystem::exists(p)) files.push_back({name, readTextFile(p.string())});
+        }
+        const bool hasTemplate = std::any_of(files.begin(), files.end(),
+            [](const EmbeddedFile &f) { return f.name == "chat_template.jinja"; });
+        const auto tokenizerConfig = std::find_if(files.begin(), files.end(),
+            [](const EmbeddedFile &f) { return f.name == "tokenizer_config.json"; });
+        if (!hasTemplate && tokenizerConfig != files.end()) {
+            const json::Value parsed = json::parse(tokenizerConfig->content);
+            const json::Value *chatTemplate = parsed.find("chat_template");
+            if (chatTemplate && chatTemplate->isString()) files.push_back({"chat_template.jinja", chatTemplate->asString()});
         }
         const json::Value config = json::parse(files[0].content);
         const Tokenizer tokenizer = Tokenizer::fromJsonText(files[1].content);

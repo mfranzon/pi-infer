@@ -1,6 +1,5 @@
 #include "lfm3.hpp"
-#include "quant.hpp"
-#include "thread_pool.hpp"
+#include "reference_ops.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -11,20 +10,15 @@ namespace pi {
 
 namespace {
 
+using ref::rmsnorm;
+using ref::rope;
+
 void require(bool ok, const std::string &what) {
     if (!ok) throw std::runtime_error("lfm3: " + what);
 }
 
-int intField(const json::Value &config, const char *key) {
-    const int64_t v = config[key].asInt();
-    require(v > 0 && v < (1 << 30), std::string("bad ") + key);
-    return static_cast<int>(v);
-}
-
-bool boolField(const json::Value &config, const char *key, bool fallback) {
-    const json::Value *v = config.find(key);
-    return v ? v->asBool() : fallback;
-}
+int intField(const json::Value &config, const char *key) { return configInt(config, key, "lfm3"); }
+bool boolField(const json::Value &config, const char *key, bool fallback) { return configBool(config, key, fallback); }
 
 Lfm3Config::Rope ropeFor(const json::Value &config, const char *layerType, int headDim) {
     const json::Value &p = config["rope_parameters"][layerType];
@@ -38,73 +32,8 @@ Lfm3Config::Rope ropeFor(const json::Value &config, const char *layerType, int h
     return rope;
 }
 
-// Runs fn(begin, end) over [0, n) split across the shared pool's threads.
-template <typename F> void parallelFor(size_t n, F &&fn) { ThreadPool::shared().parallelFor(n, 1, fn); }
-
-// y = W x, W [rows, cols]. Quantized matrices are dequantized a row group at a time.
-void matvec(const Matrix &w, std::span<const float> x, std::span<float> y) {
-    require(x.size() == w.cols && y.size() == w.rows, "matvec shape");
-    const auto dot = [&](const float *row) {
-        double sum = 0;
-        for (size_t c = 0; c < w.cols; c++) sum += double(row[c]) * double(x[c]);
-        return static_cast<float>(sum);
-    };
-    if (isQuantized(w.dtype)) {
-        parallelFor(w.rows / kQuantRows, [&](size_t begin, size_t end) {
-            std::vector<float> rows(kQuantRows * w.cols);
-            for (size_t g = begin; g < end; g++) {
-                dequantizeRowGroup(w.data, w.dtype, w.cols, g, rows.data());
-                for (size_t r = 0; r < kQuantRows; r++) y[g * kQuantRows + r] = dot(rows.data() + r * w.cols);
-            }
-        });
-        return;
-    }
-    const size_t rowBytes = w.cols * dtypeSize(w.dtype);
-    parallelFor(w.rows, [&](size_t begin, size_t end) {
-        std::vector<float> row(w.cols);
-        for (size_t r = begin; r < end; r++) {
-            convertDType(w.data + r * rowBytes, w.dtype, row.data(), DType::F32, w.cols);
-            y[r] = dot(row.data());
-        }
-    });
-}
-
-// Row `row` of W, widened to f32.
-void readRow(const Matrix &w, size_t row, std::span<float> out) {
-    if (isQuantized(w.dtype)) dequantizeRow(w.data, w.dtype, w.cols, row, out.data());
-    else convertDType(w.data + row * w.cols * dtypeSize(w.dtype), w.dtype, out.data(), DType::F32, w.cols);
-}
-
-// HF Lfm3RMSNorm: weight * x / sqrt(mean(x^2) + eps), in f32.
-void rmsnorm(std::span<float> x, std::span<const float> weight, float eps) {
-    double sumSquares = 0;
-    for (float v : x) sumSquares += double(v) * double(v);
-    const float scale = static_cast<float>(1.0 / std::sqrt(sumSquares / double(x.size()) + double(eps)));
-    for (size_t i = 0; i < x.size(); i++) x[i] = weight[i] * (x[i] * scale);
-}
-
-float silu(float x) { return x / (1.0f + std::exp(-x)); }
-float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
-
-// Rotate-half RoPE: pair (j, j + d/2) rotates by pos * invFreq[j].
-void rope(std::span<float> head, int pos, const std::vector<float> &invFreq) {
-    const size_t half = head.size() / 2;
-    for (size_t j = 0; j < half; j++) {
-        if (invFreq[j] == 0.0f) continue; // unrotated tail of partial RoPE (cos 1, sin 0)
-        const float angle = static_cast<float>(pos) * invFreq[j]; // HF: float32 product
-        const float c = std::cos(angle), s = std::sin(angle);
-        const float a = head[j], b = head[j + half];
-        head[j] = a * c - b * s;
-        head[j + half] = b * c + a * s;
-    }
-}
-
-// HF compute_default_rope_parameters, in float32 like torch.
 std::vector<float> invFrequencies(const Lfm3Config::Rope &rope, int headDim) {
-    std::vector<float> f(headDim / 2, 0.0f);
-    for (int j = 0; j < rope.rotatedPairs; j++)
-        f[j] = 1.0f / std::pow(rope.theta, static_cast<float>(2 * j) / static_cast<float>(headDim));
-    return f;
+    return ref::invFrequencies(rope.theta, rope.rotatedPairs, headDim);
 }
 
 } // namespace
@@ -143,20 +72,6 @@ Lfm3Config Lfm3Config::fromJson(const json::Value &config) {
         c.slidingWindow = intField(config, "sliding_window");
     }
     return c;
-}
-
-Matrix loadMatrix(const ModelFile &model, const std::string &name, size_t rows, size_t cols) {
-    const TensorInfo &t = model.tensor(name);
-    require(t.shape == std::vector<uint64_t>{rows, cols}, "unexpected shape of " + name);
-    return Matrix{model.data(t), t.dtype, rows, cols};
-}
-
-std::vector<float> loadVector(const ModelFile &model, const std::string &name, size_t n) {
-    const TensorInfo &t = model.tensor(name);
-    require(t.numel() == n, "unexpected size of " + name);
-    std::vector<float> v(n);
-    convertDType(model.data(t), t.dtype, v.data(), DType::F32, n);
-    return v;
 }
 
 Lfm3Reference::Lfm3Reference(const ModelFile &model, int maxPositions)
@@ -199,14 +114,7 @@ Lfm3Reference::Lfm3Reference(const ModelFile &model, int maxPositions)
 }
 
 void Lfm3Reference::product(const Matrix &w, std::span<const float> x, std::span<float> y) {
-    if (!useKernels || !isQuantized(w.dtype)) {
-        matvec(w, x, y);
-        return;
-    }
-    require(x.size() == w.cols && y.size() == w.rows, "matvec shape");
-    quantizeActivations(x, quantized_);
-    const Product p{&w, y.data()};
-    pi::matvec(ThreadPool::shared(), std::span(&p, 1), quantized_);
+    ref::product(w, x, y, useKernels, quantized_);
 }
 
 void Lfm3Reference::reset() {
@@ -266,28 +174,13 @@ void Lfm3Reference::attention(Layer &l, const std::vector<float> &h, std::vector
 
     const int first = sliding ? std::max(0, position_ - c.slidingWindow + 1) : 0;
     const size_t n = size_t(position_ - first + 1);
-    const double scale = 1.0 / std::sqrt(double(hd));
     std::vector<float> attended(size_t(c.numHeads) * hd);
-    std::vector<double> scores(n);
     for (int head = 0; head < c.numHeads; head++) {
-        const size_t kvHead = head / group;
-        const float *qh = q.data() + head * hd;
-        double maxScore = -INFINITY;
-        for (size_t t = 0; t < n; t++) {
-            const float *kt = l.keys.data() + (first + t) * kvDim + kvHead * hd;
-            double dot = 0;
-            for (size_t j = 0; j < hd; j++) dot += double(qh[j]) * double(kt[j]);
-            scores[t] = dot * scale;
-            maxScore = std::max(maxScore, scores[t]);
-        }
-        double total = 0;
-        for (double &s : scores) total += (s = std::exp(s - maxScore));
-        const float g = sigmoid(gate[head]);
-        for (size_t j = 0; j < hd; j++) {
-            double sum = 0;
-            for (size_t t = 0; t < n; t++) sum += scores[t] * double(l.values[(first + t) * kvDim + kvHead * hd + j]);
-            attended[head * hd + j] = static_cast<float>(sum / total) * g;
-        }
+        const size_t offset = first * kvDim + (head / group) * hd;
+        float *a = attended.data() + head * hd;
+        ref::attendHead(q.data() + head * hd, l.keys.data() + offset, l.values.data() + offset, n, kvDim, hd, a);
+        const float g = ref::sigmoid(gate[head]);
+        for (size_t j = 0; j < hd; j++) a[j] *= g;
     }
     product(l.oProj, attended, out);
 }
@@ -299,7 +192,7 @@ std::vector<float> Lfm3Reference::forward(int32_t token, bool computeLogits) {
     const size_t d = c.hiddenSize;
 
     std::vector<float> x(d), h(d), out(d), gate(c.intermediateSize), up(c.intermediateSize);
-    readRow(embed_, size_t(token), x);
+    ref::readRow(embed_, size_t(token), x);
 
     for (int i = 0; i < c.numLayers; i++) {
         Layer &l = layers_[i];
@@ -314,7 +207,7 @@ std::vector<float> Lfm3Reference::forward(int32_t token, bool computeLogits) {
         rmsnorm(h, l.ffnNorm, c.normEps);
         product(l.w1, h, gate);
         product(l.w3, h, up);
-        for (size_t j = 0; j < gate.size(); j++) gate[j] = silu(gate[j]) * up[j];
+        for (size_t j = 0; j < gate.size(); j++) gate[j] = ref::silu(gate[j]) * up[j];
         product(l.w2, gate, out);
         rmsnorm(out, l.postFfnNorm, c.normEps);
         for (size_t j = 0; j < d; j++) x[j] += out[j];

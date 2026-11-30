@@ -19,10 +19,11 @@ test: build/tests
 	./build/tests
 
 # Checks the tokenizer against Hugging Face output (tests/data, from tools/gen-tokenizer-fixtures.py).
-# TOKENIZER: a .pim or a tokenizer.json.
+# TOKENIZER: a .pim or a tokenizer.json; TOKENIZER_FIXTURES: its fixtures (tests/data/qwen3-tokenizer.json for Qwen3).
 TOKENIZER ?= models/lfm3-1.7b-bf16.pim
+TOKENIZER_FIXTURES ?= tests/data/lfm3-tokenizer.json
 check-tokenizer: build/pim-tokenize
-	./build/pim-tokenize $(TOKENIZER) --check tests/data/lfm3-tokenizer.json
+	./build/pim-tokenize $(TOKENIZER) --check $(TOKENIZER_FIXTURES)
 
 build/obj/%.o: %.cpp
 	@mkdir -p $(dir $@)
@@ -37,10 +38,12 @@ build/tests: $(TEST_OBJ) $(LIB_OBJ)
 clean:
 	rm -rf build
 
-# Checks the f32 reference forward pass against HF transformers (tests/data, from tools/gen-lfm3-reference.py).
+# Checks the f32 reference forward pass against HF transformers (tests/data, from tools/gen-reference.py).
+# MODEL=models/qwen3-4b-bf16.pim REFERENCE=tests/data/qwen3-reference.json for Qwen3.
 MODEL ?= models/lfm3-1.7b-bf16.pim
+REFERENCE ?= tests/data/lfm3-reference.json
 check-reference: build/pim-reference
-	./build/pim-reference $(MODEL) --check tests/data/lfm3-reference.json
+	./build/pim-reference $(MODEL) --check $(REFERENCE)
 
 .PHONY: all test check-tokenizer check-reference clean
 .SECONDARY:

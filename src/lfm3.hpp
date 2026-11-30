@@ -1,13 +1,10 @@
 #pragma once
 
-#include "dtype.hpp"
 #include "json.hpp"
 #include "kernels.hpp"
-#include "model_file.hpp"
+#include "model.hpp"
 
 #include <cstdint>
-#include <functional>
-#include <span>
 #include <vector>
 
 // LFM3 (LiquidAI): a hybrid of gated short convolutions and GQA attention layers, some with a sliding
@@ -42,32 +39,16 @@ struct Lfm3Config {
     static Lfm3Config fromJson(const json::Value &config);
 };
 
-// A tensor of the model file, checked against the expected shape. Vectors are widened to f32.
-Matrix loadMatrix(const ModelFile &model, const std::string &name, size_t rows, size_t cols);
-std::vector<float> loadVector(const ModelFile &model, const std::string &name, size_t n);
-
-// The plain f32 forward pass, one token at a time: the reference the fast kernels are checked against.
-// Weights are used from the mapped file in their stored dtype, widened to f32 (exact for bf16 and f16;
-// q8 and q4 matrices are dequantized, so a quantized model measures the weight format alone); dot
-// products accumulate in double. Matrix rows are split across ThreadPool::shared().
-class Lfm3Reference {
+// The f32 reference forward pass of LFM3 (see ReferenceModel).
+class Lfm3Reference : public ReferenceModel {
 public:
     explicit Lfm3Reference(const ModelFile &model, int maxPositions = 4096);
 
     const Lfm3Config &config() const { return config_; }
-    int position() const { return position_; }
-    void reset();
-
-    // Feeds `token` at the next position. Returns the logits for the following token, or nothing when
-    // computeLogits is false (prompt tokens whose logits nobody reads).
-    std::vector<float> forward(int32_t token, bool computeLogits = true);
-
-    // Quantized matrices through the decode kernels (int8 activations, src/kernels.hpp) instead of
-    // dequantized f32 weights: what the fast engine computes, for measuring the kernels' effect.
-    bool useKernels = false;
-
-    // Called with each layer's output during forward(), for comparing hidden states.
-    std::function<void(int layer, std::span<const float> hidden)> onLayerOutput;
+    int numLayers() const override { return config_.numLayers; }
+    int vocabSize() const override { return config_.vocabSize; }
+    void reset() override;
+    std::vector<float> forward(int32_t token, bool computeLogits = true) override;
 
 private:
     struct Layer {
@@ -90,7 +71,6 @@ private:
 
     Lfm3Config config_;
     int maxPositions_;
-    int position_ = 0;
     Matrix embed_;
     std::vector<float> finalNorm_;
     std::vector<Layer> layers_;

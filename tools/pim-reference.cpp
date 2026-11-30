@@ -1,14 +1,14 @@
 // pim-reference <model.pim> --check <reference.json> [--tolerance T]
 // pim-reference <model.pim> <prompt> [--tokens N] [--kernels]
 //
-// Runs the f32 reference forward pass (src/lfm3.hpp). --check compares it with what HF transformers
-// computed (tools/gen-lfm3-reference.py): logits at the recorded positions, the log-sum-exp over the whole
+// Runs the f32 reference forward pass (src/model.hpp: LFM3 or Qwen3). --check compares it with what HF
+// transformers computed (tools/gen-reference.py): logits at the recorded positions, the log-sum-exp over the whole
 // vocabulary, the greedy continuation, and each layer's output. Otherwise it greedily continues a
 // prompt (chat formatting is the caller's: write <|im_start|>... yourself). --kernels runs quantized
 // products through the decode kernels (src/kernels.hpp).
 
-#include "lfm3.hpp"
 #include "mapped_file.hpp"
+#include "model.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -38,7 +38,8 @@ static std::vector<int32_t> ids(const json::Value &array) {
 
 static int check(const ModelFile &model, const std::string &path, double tolerance) {
     const json::Value reference = json::parse(readTextFile(path));
-    Lfm3Reference ref(model);
+    const std::unique_ptr<ReferenceModel> model_ = createReference(model);
+    ReferenceModel &ref = *model_;
     size_t failures = 0, tokens = 0;
     double worst = 0, seconds = 0;
     const auto fail = [&](const std::string &what) {
@@ -53,7 +54,7 @@ static int check(const ModelFile &model, const std::string &path, double toleran
         const json::Value::Array &positions = cs["positions"].asArray();
         const json::Value *layers = cs.find("layers");
 
-        std::vector<float> layerRms(ref.config().numLayers), layerFirst(size_t(ref.config().numLayers) * 8);
+        std::vector<float> layerRms(ref.numLayers()), layerFirst(size_t(ref.numLayers()) * 8);
         ref.onLayerOutput = [&](int layer, std::span<const float> x) {
             double s = 0;
             for (float v : x) s += double(v) * v;
@@ -89,7 +90,7 @@ static int check(const ModelFile &model, const std::string &path, double toleran
         tokens += prompt.size();
 
         if (layers) {
-            for (int l = 0; l < ref.config().numLayers; l++) {
+            for (int l = 0; l < ref.numLayers(); l++) {
                 const json::Value &e = (*layers)[l];
                 double rel = std::fabs(layerRms[l] - e["rms"].asNumber()) / e["rms"].asNumber();
                 for (int j = 0; j < 8; j++)
@@ -126,7 +127,8 @@ static int check(const ModelFile &model, const std::string &path, double toleran
 
 static int generate(const ModelFile &model, const std::string &text, int count, bool kernels) {
     const Tokenizer tok = Tokenizer::fromJsonText(model.file("tokenizer.json"));
-    Lfm3Reference ref(model);
+    const std::unique_ptr<ReferenceModel> model_ = createReference(model);
+    ReferenceModel &ref = *model_;
     ref.useKernels = kernels;
     const std::vector<int32_t> prompt = tok.encode(text);
     std::vector<float> logits;
@@ -138,7 +140,7 @@ static int generate(const ModelFile &model, const std::string &text, int count, 
         const std::string &bytes = tok.tokenBytes(next);
         std::fwrite(bytes.data(), 1, bytes.size(), stdout);
         std::fflush(stdout);
-        if ((tok.isSpecial(next) && bytes == "<|im_end|>") || i + 1 == count) break;
+        if ((tok.isSpecial(next) && (bytes == "<|im_end|>" || bytes == "<|endoftext|>")) || i + 1 == count) break;
         logits = ref.forward(next);
         forwards++;
     }

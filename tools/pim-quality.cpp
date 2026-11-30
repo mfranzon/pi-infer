@@ -6,7 +6,7 @@
 // batches (Lfm3Engine::evaluate) wherever the next tokens are already known: all of a text, and the prompt
 // of a chat (the answer is generated a token at a time, so it is fed that way, after the batched prompt).
 // How much a model file's weight format changes the model's predictions: the reference forward pass
-// (src/lfm3.hpp) runs the reference and every candidate in lockstep over the same tokens, and compares
+// (src/model.hpp) runs the reference and every candidate in lockstep over the same tokens, and compares
 // their next-token distributions at every position:
 //   KL      mean (and worst) KL(reference || candidate), in nats
 //   top-1   how often the candidates' argmax is the reference's
@@ -15,9 +15,9 @@
 // it greedily for N tokens (default 128) and the candidates are fed the same answer, so the comparison
 // covers text the model itself produces.
 
-#include "lfm3.hpp"
 #include "lfm3_engine.hpp"
 #include "mapped_file.hpp"
+#include "model.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -50,7 +50,7 @@ struct Stats {
 struct Model {
     std::string path;
     std::unique_ptr<ModelFile> file;
-    std::unique_ptr<Lfm3Reference> reference;
+    std::unique_ptr<ReferenceModel> reference;
     std::unique_ptr<Lfm3Engine> engine;
     bool batched = false;
     std::vector<float> pending; // batched: logits of positions [next, next + pending / vocab)
@@ -149,12 +149,14 @@ int main(int argc, char **argv) {
                 options.maxContext = 4096;
                 m.engine = std::make_unique<Lfm3Engine>(*m.file, options);
             } else {
-                m.reference = std::make_unique<Lfm3Reference>(*m.file);
+                m.reference = createReference(*m.file);
                 m.reference->useKernels = kernels;
             }
             models.push_back(std::move(m));
         }
         const Tokenizer tok = Tokenizer::fromJsonText(models[0].file->file("tokenizer.json"));
+        // LFM3 starts every sequence with <|startoftext|>; Qwen3's chat template adds no start token.
+        const std::string start = tok.addedTokenId("<|startoftext|>") >= 0 ? "<|startoftext|>" : "";
 
         const auto report = [&](const std::string &title, const std::vector<Stats> &stats, bool withPpl) {
             std::printf("%s\n  %-36s  %9s  %8s  %7s%s\n", title.c_str(), "model", "mean KL", "max KL", "top-1",
@@ -163,11 +165,11 @@ int main(int argc, char **argv) {
             std::fflush(stdout);
         };
         for (const std::string &path : texts) {
-            const std::vector<int32_t> ids = tok.encode("<|startoftext|>" + readTextFile(path));
+            const std::vector<int32_t> ids = tok.encode(start + readTextFile(path));
             report("text " + path + " (" + std::to_string(ids.size()) + " tokens)", run(models, ids, 0, true), true);
         }
         for (const std::string &path : chats) {
-            const std::vector<int32_t> ids = tok.encode("<|startoftext|><|im_start|>user\n" + readTextFile(path) +
+            const std::vector<int32_t> ids = tok.encode(start + "<|im_start|>user\n" + readTextFile(path) +
                 "<|im_end|>\n<|im_start|>assistant\n");
             report("chat " + path + " (" + std::to_string(ids.size()) + " prompt tokens, " + std::to_string(generate) +
                     " answer tokens from the reference)",

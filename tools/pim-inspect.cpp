@@ -3,8 +3,10 @@
 // Prints what a .pim file holds. --verify checks every tensor against the Hugging Face source:
 // same names, same shapes, and the same bytes after the same dtype conversion (q8 and q4: dequantized,
 // within an RMS error that only a packing bug exceeds); and every embedded file against the file of the
-// same name in the folder.
+// same name in the folder (an embedded chat_template.jinja the folder lacks: against tokenizer_config.json's
+// chat_template, where pim-convert took it from).
 
+#include "json.hpp"
 #include "model_file.hpp"
 #include "quant.hpp"
 #include "safetensors.hpp"
@@ -78,7 +80,15 @@ static int verify(const ModelFile &model, const std::string &folder) {
         }
     }
     for (const auto &[name, bytes] : model.files()) {
-        if (readTextFile((std::filesystem::path(folder) / name).string()) != bytes) {
+        const std::filesystem::path p = std::filesystem::path(folder) / name;
+        std::string text;
+        if (name == "chat_template.jinja" && !std::filesystem::exists(p)) {
+            const json::Value config = json::parse(readTextFile((std::filesystem::path(folder) / "tokenizer_config.json").string()));
+            text = config["chat_template"].asString();
+        } else {
+            text = readTextFile(p.string());
+        }
+        if (text != bytes) {
             std::printf("FILE     %s\n", name.c_str());
             failures++;
         }
