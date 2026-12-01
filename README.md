@@ -88,7 +88,10 @@ uv run --with torch --with "transformers==5.20.1" python -I tools/gen-reference.
 #   --tokens N --threads N (decode) --prefill-threads N --batch N (prompt tokens per pass; 1: one at a time) --context N
 ```
 
-The fast engine (`src/lfm3_engine.hpp`): q4 / q8 matrices through the kernels, f16 KV cache. Sampling
+The fast engine (`src/engine.hpp`; `src/lfm3_engine.hpp`, `src/qwen3_engine.hpp`, picked by the model's
+`model_type`): q4 / q8 matrices through the kernels, f16 KV cache. `--context N` caps the positions; by default
+it is fitted to the machine's memory (what the model file and 1 GB for the rest leave to the KV cache, at most
+32768): ~5K positions for Qwen3-4B q4 on a 4 GB Pi 5 (144 KB per position). Sampling
 (`src/sampler.hpp`, as HF generate() does it) defaults to the model's `generation_config.json`;
 `--greedy`, `--temperature T`, `--top-k K`, `--top-p P`, `--repetition-penalty R`, `--seed S` override it. The prompt
 is prefilled in batches (compute-bound, 4 threads), the answer decoded a token at a time (memory-bound, 3

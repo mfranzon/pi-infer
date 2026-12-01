@@ -53,7 +53,7 @@ http::Response jsonResponse(int status, const json::Value &body) {
 struct Server {
     std::string modelId, apiKey;
     bool thinkInline = false;
-    Lfm3Engine &engine;
+    Engine &engine;
     ChatSession &session;
     SamplingParams defaults;
     uint64_t requests = 0;
@@ -229,13 +229,13 @@ int main(int argc, char **argv) {
         if (!chatTemplate || !isKnownChatTemplate(*chatTemplate))
             std::fprintf(stderr, "warning: the model's chat template is not the one src/chat.hpp implements\n");
         const json::Value generation = generationConfig(model);
-        Lfm3Engine engine(model, flags.engine);
-        ChatSession session(engine, tok, eosTokens(generation));
-        Server server{std::filesystem::path(modelPath).filename().string(), apiKey, thinkInline, engine, session,
+        const std::unique_ptr<Engine> engine = createEngine(model, flags.engine);
+        ChatSession session(*engine, tok, eosTokens(generation));
+        Server server{std::filesystem::path(modelPath).filename().string(), apiKey, thinkInline, *engine, session,
             flags.sampling(generation)};
         http::Server listener(host, port);
         std::printf("%s serving %s on http://%s:%d/v1 (context %d, %s)\n", now().c_str(), server.modelId.c_str(),
-            host.c_str(), listener.port(), engine.maxContext(), describe(server.defaults).c_str());
+            host.c_str(), listener.port(), engine->maxContext(), describe(server.defaults).c_str());
         std::fflush(stdout);
         for (;;) {
             http::Connection c(listener.accept());

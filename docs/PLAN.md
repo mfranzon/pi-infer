@@ -369,14 +369,27 @@ REFERENCE=tests/data/qwen3-reference.json`: 3 prompts (15, 17, 388 tokens), max 
 tokens/s, 3 min on the Mac. LFM3's check is unchanged by the refactor (2.98e-4). Mac only: the bf16 file is
 8 GB; on a Pi the reference runs on the q4 file for 8.3's checks.
 
-**8.3 Engine, and one engine interface.** `src/qwen3_engine.hpp` (`Qwen3Engine`), reusing kernels and the
-attention code. To keep the tools model-agnostic, an `Engine` interface (`decode`, `prefill`, `evaluate`,
-`checkpoint`/`restore`, `reset`, `position`, `maxContext`, `vocabSize`) that `Lfm3Engine` and `Qwen3Engine`
-implement, chosen by `config.json`'s `model_type` (`createEngine`); `ChatSession`, `pim-run`, `pim-chat`,
-`pim-serve`, `pim-quality` take it. Qwen3's checkpoint is just a position (every layer is full attention).
-`--context N` everywhere, the default fitted to free memory.
-Checks: a tiny random Qwen3 model (batch vs decode, checkpoint restore), `pim-quality engine:` / `prefill:`
-against the q4 reference (KL ~0.001 expected, as LFM3), LFM3's numbers unchanged.
+**8.3 Engine, and one engine interface.** ✅ `src/engine.hpp`: `Engine` holds what both models share (options,
+position, thread pool, int8 activations; `decode` / `prefill` / `evaluate` over a per-model `forward`;
+`checkpoint` / `restore`, `vocabSize`, `kvBytesPerPosition`) and `createEngine` picks by `model_type`. The NEON
+pieces moved from the LFM3 engine to `src/engine_ops.hpp`, with the f16 attention loop (`attendF16`) both use.
+`src/qwen3_engine.hpp` (`Qwen3Engine`): every layer full attention, a checkpoint is just a position.
+`ChatSession`, `pim-run`, `pim-chat`, `pim-serve`, `pim-quality` take any engine; the sampled logits stop at
+the tokenizer's ids (Qwen3's 267 padding rows never come out), and `pim-run` adds `<|startoftext|>` only if
+the tokenizer has it. `--context N`; by default physical memory less the model file and 1 GiB, over the KV
+bytes per position, in steps of 1024 up to 32768: **5120 for Qwen3-4B q4 on a Pi 5** (144 KB per position),
+32768 for LFM3 as before.
+Checks:
+- `tests/test_qwen3_engine.cpp`, a tiny random Qwen3: decode within 0.8% of `Qwen3Reference` through the same
+  int8 kernels (the f16 cache moves activations across int8 steps); batches and prefill within 1e-4 of
+  decode; a restored checkpoint identical to a fresh run. Breaking the engine (query RoPE skipped, wrong KV
+  head, the cache shifted a slot) gives 19-54%: caught.
+- `pim-quality` against the q4 reference, bench prompt (Mac): text KL 0.00080 (prefill 0.00075), top-1 98.5% /
+  98.8%, ppl 20.98 / 20.93 (reference 20.98); chat (339 + 256 tokens) 0.00074 / 0.00079, 98.2% / 98.5%. The same
+  int8 noise as LFM3.
+- LFM3 unchanged on pi4: text 0.00078 / 0.00081, chat 0.0024 / 0.0025, as in 5.5.
+- pi4: Qwen3 greedy text coherent, 4.2 tok/s decode and ~24 tok/s prefill (pi4 throttles; pi2's numbers in
+  8.4). The first forward of a run pages the 2.27 GB file in from the SD card: seconds for a short prompt.
 
 **8.4 Speed on a Pi.** `tools/bench.sh` for Qwen3; dllama's baseline from its own converter
 (`qwen3_4b_q40`, it supports Qwen3) on the same Pi. Targets: decode within 10% of the ~180 ms floor (~5 tok/s),

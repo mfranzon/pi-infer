@@ -2,8 +2,8 @@
 //
 // A model written kernels:<file.pim> runs its quantized products through the decode kernels (int8
 // activations) instead of dequantized f32 weights; engine:<file.pim> runs the fast engine
-// (src/lfm3_engine.hpp) instead of the reference, a token at a time; prefill:<file.pim> runs the engine in
-// batches (Lfm3Engine::evaluate) wherever the next tokens are already known: all of a text, and the prompt
+// (src/engine.hpp) instead of the reference, a token at a time; prefill:<file.pim> runs the engine in
+// batches (Engine::evaluate) wherever the next tokens are already known: all of a text, and the prompt
 // of a chat (the answer is generated a token at a time, so it is fed that way, after the batched prompt).
 // How much a model file's weight format changes the model's predictions: the reference forward pass
 // (src/model.hpp) runs the reference and every candidate in lockstep over the same tokens, and compares
@@ -15,7 +15,7 @@
 // it greedily for N tokens (default 128) and the candidates are fed the same answer, so the comparison
 // covers text the model itself produces.
 
-#include "lfm3_engine.hpp"
+#include "engine.hpp"
 #include "mapped_file.hpp"
 #include "model.hpp"
 #include "tokenizer.hpp"
@@ -51,7 +51,7 @@ struct Model {
     std::string path;
     std::unique_ptr<ModelFile> file;
     std::unique_ptr<ReferenceModel> reference;
-    std::unique_ptr<Lfm3Engine> engine;
+    std::unique_ptr<Engine> engine;
     bool batched = false;
     std::vector<float> pending; // batched: logits of positions [next, next + pending / vocab)
     size_t next = 0;
@@ -67,9 +67,9 @@ struct Model {
             const std::span<const float> logits = engine->decode(tokens[i]);
             return {logits.begin(), logits.end()};
         }
-        const size_t vocab = size_t(engine->config().vocabSize);
+        const size_t vocab = size_t(engine->vocabSize());
         if (pending.empty()) {
-            const size_t n = std::min(tokens.size() - i, size_t(Lfm3Engine::Options{}.batch));
+            const size_t n = std::min(tokens.size() - i, size_t(engine->options().batch));
             const std::span<const float> logits = engine->evaluate(std::span(tokens).subspan(i, n));
             pending.assign(logits.begin(), logits.end());
             next = i;
@@ -145,9 +145,9 @@ int main(int argc, char **argv) {
             Model m;
             m.path = p, m.file = std::make_unique<ModelFile>(p.substr(prefix)), m.batched = batched;
             if (engine || batched) {
-                Lfm3Engine::Options options;
+                Engine::Options options;
                 options.maxContext = 4096;
-                m.engine = std::make_unique<Lfm3Engine>(*m.file, options);
+                m.engine = createEngine(*m.file, options);
             } else {
                 m.reference = createReference(*m.file);
                 m.reference->useKernels = kernels;

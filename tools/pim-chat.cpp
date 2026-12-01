@@ -84,8 +84,8 @@ int main(int argc, char **argv) {
         const json::Value generation = generationConfig(model);
         const SamplingParams sampling = flags.sampling(generation);
         Sampler sampler(sampling);
-        Lfm3Engine engine(model, flags.engine);
-        ChatSession session(engine, tok, eosTokens(generation));
+        const std::unique_ptr<Engine> engine = createEngine(model, flags.engine);
+        ChatSession session(*engine, tok, eosTokens(generation));
 
         const bool color = isatty(STDOUT_FILENO);
         const char *dim = color ? "\x1b[2m" : "", *plain = color ? "\x1b[0m" : "";

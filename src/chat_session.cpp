@@ -27,7 +27,7 @@ size_t completeUtf8(std::string_view b) {
     return b.size();
 }
 
-ChatSession::ChatSession(Lfm3Engine &engine, const Tokenizer &tokenizer, std::vector<int32_t> eos)
+ChatSession::ChatSession(Engine &engine, const Tokenizer &tokenizer, std::vector<int32_t> eos)
     : engine_(engine), tokenizer_(tokenizer), eos_(std::move(eos)), thinkStart_(tokenizer.addedTokenId("<think>")),
       thinkEnd_(tokenizer.addedTokenId("</think>")) {
     if (eos_.empty()) throw std::runtime_error("chat: the model has no end token");
@@ -66,7 +66,9 @@ AssistantReply ChatSession::reply(const std::vector<ChatMessage> &messages, cons
     s.reusedTokens = sequence_.size();
 
     auto start = Clock::now();
-    std::span<const float> logits = engine_.prefill(std::span(tokens).subspan(sequence_.size()));
+    // the logits past the tokenizer's ids (the embedding's padding rows) are never sampled
+    const size_t vocab = std::min(size_t(engine_.vocabSize()), tokenizer_.vocabSize());
+    std::span<const float> logits = engine_.prefill(std::span(tokens).subspan(sequence_.size())).first(vocab);
     sequence_ = tokens;
     checkpoint_ = engine_.checkpoint();
     s.prefillSeconds = since(start);
@@ -99,7 +101,6 @@ AssistantReply ChatSession::reply(const std::vector<ChatMessage> &messages, cons
     const auto isEnd = [&](int32_t t) { return std::find(eos_.begin(), eos_.end(), t) != eos_.end(); };
     const auto allowed = [&](int32_t t) {
         if (isEnd(t)) return json->complete();
-        if (size_t(t) >= tokenizer_.vocabSize()) return false; // the logits can be padded past the vocabulary
         const std::string &bytes = tokenizer_.tokenBytes(t);
         return !tokenizer_.isAdded(t) && !bytes.empty() && json->accepts(bytes);
     };
@@ -131,7 +132,7 @@ AssistantReply ChatSession::reply(const std::vector<ChatMessage> &messages, cons
             }
         }
         if (engine_.position() + 1 >= engine_.maxContext()) break; // Length
-        logits = engine_.decode(next);
+        logits = engine_.decode(next).first(vocab);
         sequence_.push_back(next);
     }
     emit(true);

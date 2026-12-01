@@ -2,7 +2,7 @@
 
 #include "chat.hpp"
 #include "json_grammar.hpp"
-#include "lfm3_engine.hpp"
+#include "engine.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 
@@ -23,7 +23,7 @@ namespace pi {
 
 class ChatSession {
 public:
-    ChatSession(Lfm3Engine &engine, const Tokenizer &tokenizer, std::vector<int32_t> eos);
+    ChatSession(Engine &engine, const Tokenizer &tokenizer, std::vector<int32_t> eos);
 
     struct Stats {
         size_t promptTokens = 0;    // the rendered conversation
@@ -47,12 +47,12 @@ public:
     void reset(); // forget the engine's sequence
 
 private:
-    Lfm3Engine &engine_;
+    Engine &engine_;
     const Tokenizer &tokenizer_;
     std::vector<int32_t> eos_;
     int32_t thinkStart_, thinkEnd_;
     std::vector<int32_t> sequence_; // the tokens the engine has processed, in order
-    Lfm3Engine::Checkpoint checkpoint_;
+    Engine::Checkpoint checkpoint_;
 };
 
 // The length of the longest prefix of `bytes` that does not end inside a UTF-8 sequence.

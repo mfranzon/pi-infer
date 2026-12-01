@@ -1,6 +1,6 @@
 #pragma once
 
-#include "lfm3_engine.hpp"
+#include "engine.hpp"
 #include "model_file.hpp"
 #include "sampler.hpp"
 
@@ -21,7 +21,7 @@ struct GenerationFlags {
     std::optional<float> temperature, topP, repetitionPenalty;
     std::optional<int> topK;
     std::optional<uint64_t> seed;
-    Lfm3Engine::Options engine;
+    Engine::Options engine;
 
     // If argv[i] is one of these flags, takes it (and its value, advancing i) and returns true.
     bool parse(int argc, char **argv, int &i) {

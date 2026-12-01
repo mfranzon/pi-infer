@@ -2,7 +2,7 @@
 //         [--greedy] [--temperature T] [--top-k K] [--top-p P] [--repetition-penalty R] [--seed S]
 //         [--threads N] [--prefill-threads N] [--batch N] [--context N]       (src/cli.hpp, as pim-chat)
 //
-// Generation with the fast engine (src/lfm3_engine.hpp), timing the prompt (prefilled in batches; --batch 1
+// Generation with the fast engine (src/engine.hpp), timing the prompt (prefilled in batches; --batch 1
 // feeds it a token at a time) and the answer separately. --chat makes the prompt a user turn of LFM3's chat
 // format (src/chat.hpp; --system adds a system turn, --no-think turns thinking off); otherwise it is fed as
 // written (after <|startoftext|>). It stops at the model's eos_token_id.
@@ -15,7 +15,7 @@
 
 #include "chat.hpp"
 #include "cli.hpp"
-#include "lfm3_engine.hpp"
+#include "engine.hpp"
 #include "sampler.hpp"
 #include "tokenizer.hpp"
 
@@ -36,7 +36,6 @@ int main(int argc, char **argv) {
     std::optional<std::string> system;
     int count = 256, steps = 0;
     GenerationFlags flags;
-    const Lfm3Engine::Options &options = flags.engine;
     try {
         for (int i = 1; i < argc; i++) {
             const std::string arg = argv[i];
@@ -61,8 +60,12 @@ int main(int argc, char **argv) {
         const SamplingParams sampling = flags.sampling(generation);
         Sampler sampler(sampling);
         const std::vector<int32_t> eos = eosTokens(generation);
-        Lfm3Engine engine(model, options);
-        std::string text = "<|startoftext|>" + prompt;
+        const std::unique_ptr<Engine> engine = createEngine(model, flags.engine);
+        const Engine::Options &options = engine->options();
+        // LFM3 starts every sequence with <|startoftext|>; Qwen3 has no start token.
+        std::string text = (tok.addedTokenId("<|startoftext|>") >= 0 ? "<|startoftext|>" : "") + prompt;
+        // the logits past the tokenizer's ids (the embedding's padding rows) are never sampled
+        const size_t vocab = std::min(size_t(engine->vocabSize()), tok.vocabSize());
         if (chat) {
             const std::string_view *chatTemplate = model.findFile("chat_template.jinja");
             if (!chatTemplate || !isKnownChatTemplate(*chatTemplate))
@@ -82,7 +85,7 @@ int main(int argc, char **argv) {
         }
 
         auto start = Clock::now();
-        std::span<const float> logits = engine.prefill(ids);
+        std::span<const float> logits = engine->prefill(ids).first(vocab);
         const double promptSeconds = seconds(start);
 
         start = Clock::now();
@@ -97,7 +100,7 @@ int main(int argc, char **argv) {
                 std::fflush(stdout);
             }
             if ((steps == 0 && end) || i + 1 == count) break;
-            logits = engine.decode(next);
+            logits = engine->decode(next).first(vocab);
             forwards++;
         }
         const double answerSeconds = seconds(start);
@@ -112,7 +115,7 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "\nprompt: %zu tokens, %.2f tok/s (batches of %d, %d threads); answer: %d tokens, %.2f tok/s (%d threads)\n",
             promptTokens, double(promptTokens) / promptSeconds, options.batch, options.prefillThreads, forwards + 1,
             forwards / answerSeconds, options.threads);
-        std::fprintf(stderr, "%s\n", describe(sampling).c_str());
+        std::fprintf(stderr, "%s; context %d\n", describe(sampling).c_str(), options.maxContext);
         return 0;
     } catch (const std::exception &e) {
         std::fprintf(stderr, "error: %s\n", e.what());
