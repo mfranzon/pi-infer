@@ -11,12 +11,15 @@ namespace pi {
 
 using unicode::CharClass;
 
-// The split patterns this file matches by hand, by how many digits \p{N} takes: LFM3's {1,3}, Qwen's one.
+// The split patterns this file matches by hand: LFM3's (\p{N}{1,3}), Qwen3's (one digit), Qwen4's (one digit,
+// combining marks inside words).
 static constexpr std::string_view kSplitPatterns[] = {
     R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re",
     R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re",
+    R"re((?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+)re",
 };
-static constexpr size_t kSplitDigits[] = {3, 1};
+static constexpr size_t kSplitDigits[] = {3, 1, 1};
+static constexpr bool kSplitMarks[] = {false, false, true};
 
 namespace {
 
@@ -53,14 +56,15 @@ size_t matchAt(const std::vector<Char> &chars, size_t i, size_t maxDigits) {
         }
     }
 
-    // [^\r\n\p{L}\p{N}]?\p{L}+
+    // [^\r\n\p{L}\p{N}]?\p{L}+, or with marks [^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+ (a mark can also be the prefix).
+    // Without marks there are none: preTokenize makes them Other.
     {
+        const auto word = [&](size_t k) { return cls(k) == CharClass::Letter || cls(k) == CharClass::Mark; };
         size_t j = i;
-        if (cls(i) != CharClass::Letter && cls(i) != CharClass::Number && !isNewline(chars[i]) && i + 1 < n &&
-            cls(i + 1) == CharClass::Letter)
+        if (cls(i) != CharClass::Letter && cls(i) != CharClass::Number && !isNewline(chars[i]) && i + 1 < n && word(i + 1))
             j = i + 1;
-        if (cls(j) == CharClass::Letter) {
-            while (j < n && cls(j) == CharClass::Letter) j++;
+        if (word(j)) {
+            while (j < n && word(j)) j++;
             return j - i;
         }
     }
@@ -72,7 +76,7 @@ size_t matchAt(const std::vector<Char> &chars, size_t i, size_t maxDigits) {
         return j - i;
     }
 
-    // ' ?[^\s\p{L}\p{N}]+[\r\n]*'
+    // ' ?[^\s\p{L}\p{N}]+[\r\n]*', or with marks ' ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*'
     {
         size_t j = i;
         if (chars[i].cp == ' ' && i + 1 < n && cls(i + 1) == CharClass::Other) j = i + 1;
@@ -83,7 +87,7 @@ size_t matchAt(const std::vector<Char> &chars, size_t i, size_t maxDigits) {
         }
     }
 
-    // Everything left starts with whitespace (every character is a letter, number, space or other).
+    // Everything left starts with whitespace (every character is a letter, mark, number, space or other).
     size_t end = i;
     while (end < n && cls(end) == CharClass::Space) end++;
 
@@ -137,6 +141,7 @@ bool isNullOr(const json::Value *v, bool value) { return !v || v->isNull() || (v
 struct Pipeline {
     bool nfc = false;
     size_t maxDigits = 3;
+    bool marksInWords = false;
 };
 
 Pipeline checkPipeline(const json::Value &root) {
@@ -156,6 +161,7 @@ Pipeline checkPipeline(const json::Value &root) {
     const auto known = std::find(std::begin(kSplitPatterns), std::end(kSplitPatterns), pattern->asString());
     require(known != std::end(kSplitPatterns), "split pattern");
     pipeline.maxDigits = kSplitDigits[known - std::begin(kSplitPatterns)];
+    pipeline.marksInWords = kSplitMarks[known - std::begin(kSplitPatterns)];
     const json::Value &byteLevel = pre["pretokenizers"][1];
     require(byteLevel["type"].asString() == "ByteLevel" && !byteLevel["add_prefix_space"].asBool() &&
                 !byteLevel["use_regex"].asBool(),
@@ -178,12 +184,13 @@ Pipeline checkPipeline(const json::Value &root) {
 
 } // namespace
 
-std::vector<std::string_view> preTokenize(std::string_view text, size_t maxDigits) {
+std::vector<std::string_view> preTokenize(std::string_view text, size_t maxDigits, bool marksInWords) {
     std::vector<Char> chars;
     chars.reserve(text.size());
     for (size_t pos = 0, len; pos < text.size(); pos += len) {
         const uint32_t cp = unicode::decodeUtf8(text, pos, len);
-        const CharClass cls = cp == unicode::kInvalid ? CharClass::Other : unicode::charClass(cp);
+        CharClass cls = cp == unicode::kInvalid ? CharClass::Other : unicode::charClass(cp);
+        if (cls == CharClass::Mark && !marksInWords) cls = CharClass::Other;
         chars.push_back({cp, cls, static_cast<uint32_t>(pos)});
     }
     std::vector<std::string_view> pieces;
@@ -204,6 +211,7 @@ Tokenizer::Tokenizer(const json::Value &root) {
     const Pipeline pipeline = checkPipeline(root);
     nfc_ = pipeline.nfc;
     maxDigits_ = pipeline.maxDigits;
+    marksInWords_ = pipeline.marksInWords;
     const json::Value &model = root["model"];
     const json::Value *ignoreMerges = model.find("ignore_merges");
     ignoreMerges_ = ignoreMerges && ignoreMerges->asBool();
@@ -327,9 +335,9 @@ void Tokenizer::encodeWord(std::string_view word, std::vector<int32_t> &out) con
 void Tokenizer::encodeSegment(std::string_view segment, std::vector<int32_t> &out) const {
     if (nfc_) {
         const std::string normalized = unicode::nfc(segment);
-        for (std::string_view piece : preTokenize(normalized, maxDigits_)) encodeWord(piece, out);
+        for (std::string_view piece : preTokenize(normalized, maxDigits_, marksInWords_)) encodeWord(piece, out);
     } else {
-        for (std::string_view piece : preTokenize(segment, maxDigits_)) encodeWord(piece, out);
+        for (std::string_view piece : preTokenize(segment, maxDigits_, marksInWords_)) encodeWord(piece, out);
     }
 }
 

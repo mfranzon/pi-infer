@@ -513,8 +513,33 @@ What is new compared with LFM3 and Qwen3:
     gates are all strongly negative, so the signed sqrt is not what amplifies errors. The conv branch rmsnorms
     the gated value back to unit scale, so a row's relative error passes through it undamped. The spikes are
     probably MoE routing flips; not checked.
-- Still to do: the full model through our reference (experts paged from the SSD), and with it the table's
-  format by quality over many tokens (bf16 vs q8 vs q4), not by logits at a few positions.
+- ✅ **Qwen4's tokenizer.** Its split pattern is Qwen3's with combining marks inside words (`[\p{L}\p{M}]+`,
+  `[^\s\p{L}\p{M}\p{N}]+`), and it has no NFC. `CharClass::Mark` is new in the generated tables. A mark is
+  found by probing Qwen4's own pre-tokenizer: a character that is "other" under LFM3's pattern but joins "a" under
+  Qwen4's. The 831 existing ranges are unchanged; 321 mark ranges are new. Under the LFM3 and Qwen3 patterns a
+  mark stays "other".
+  - `gen-tokenizer-fixtures.py` on Qwen4 (`tests/data/qwen4-tokenizer.json`): 3049 texts, identical ids. With
+    marks left out of words, 714 of them fail. LFM3 (3072) and Qwen3 (3065) are unchanged.
+- ✅ **The full model through our reference**, the experts paged from the SSD through the mapped checkpoint, the
+  table from the bf16 node files: "The capital of Italy is" → " Rome, a city that has been inhabited since
+  around 1000 BC and is situated in the central-western". 1.7 tokens/s on the Mac (24 GB).
+  - `pim-quality` takes `<model>#ngram=<prefix>` to read a Qwen4 model's table from node files, so table formats
+    compare like weight formats.
+- **The table's format on the full model** (`pim-quality`, `tests/data/bench-prompt.txt`, 331 tokens; the
+  reference reads bf16 node files; 7.6 min on the Mac):
+
+  | table | per node | mean KL | max KL | top-1 | ppl |
+  |---|---|---|---|---|---|
+  | bf16 | 10.2 GB | 0 | 0 | 100% | 6.736 |
+  | q8 | 5.5 GB | 0.0107 | 0.79 | 96.7% | 6.799 |
+  | q4 | 2.9 GB | 0.0296 | 1.96 | 94.6% | 6.738 |
+
+  - The table is sensitive. q8's rows are only 0.53% off (relative RMS), but it already costs KL 0.011. For
+    comparison, q8 on all of LFM3's weights costs 0.0004. The likely reason is the PLE conv branch: it rmsnorms
+    the gated value back to unit scale, so a row's error enters the residual undamped at layer 1. The q8 and q4
+    files are not at fault: 20k sampled rows per file equal the checkpoint's row encoded on its own.
+  - One text of 331 tokens, so the perplexities are noise (q4 below q8). The decision waits for 9.2, where the
+    q2 experts will cost far more than either. q4 fits the plan's SD-card budget; q8 if a node has room.
 
 **9.2 The 2-bit expert format and its kernel.**
 - A q2 format packed four rows interleaved for `sdot`, as for q4/q8.

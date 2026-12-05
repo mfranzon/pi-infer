@@ -14,15 +14,20 @@
 // --text scores a file's raw text. --chat makes a file the user turn of a chat; the reference then answers
 // it greedily for N tokens (default 128) and the candidates are fed the same answer, so the comparison
 // covers text the model itself produces.
+//
+// A Qwen4 model written <model>#ngram=<prefix> reads its n-gram table from <prefix>-node0.ngram, -node1, ...
+// (pim-convert --ngram), so the table's formats compare like the weights'.
 
 #include "engine.hpp"
 #include "mapped_file.hpp"
 #include "model.hpp"
+#include "qwen4.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <filesystem>
 #include <memory>
 #include <string>
 
@@ -142,8 +147,16 @@ int main(int argc, char **argv) {
             const bool kernels = p.rfind("kernels:", 0) == 0, engine = p.rfind("engine:", 0) == 0;
             const bool batched = p.rfind("prefill:", 0) == 0;
             const size_t prefix = kernels ? 8 : engine ? 7 : batched ? 8 : 0;
+            const size_t hash = p.find("#ngram=");
+            std::vector<std::string> ngramFiles;
+            if (hash != std::string::npos) {
+                const std::string ngram = p.substr(hash + 7);
+                for (int k = 0; std::filesystem::exists(ngram + "-node" + std::to_string(k) + ".ngram"); k++)
+                    ngramFiles.push_back(ngram + "-node" + std::to_string(k) + ".ngram");
+                if (ngramFiles.empty()) throw std::runtime_error("no " + ngram + "-node0.ngram");
+            }
             Model m;
-            m.path = p, m.file = std::make_unique<ModelFile>(p.substr(prefix)), m.batched = batched;
+            m.path = p, m.file = std::make_unique<ModelFile>(p.substr(prefix, hash - prefix)), m.batched = batched;
             if (engine || batched) {
                 Engine::Options options;
                 options.maxContext = 4096;
@@ -151,6 +164,11 @@ int main(int argc, char **argv) {
             } else {
                 m.reference = createReference(*m.file);
                 m.reference->useKernels = kernels;
+            }
+            if (!ngramFiles.empty()) {
+                auto *qwen4 = dynamic_cast<Qwen4Reference *>(m.reference.get());
+                if (!qwen4) throw std::runtime_error(p + ": #ngram= is for the Qwen4 reference");
+                qwen4->useNGramFiles(ngramFiles);
             }
             models.push_back(std::move(m));
         }

@@ -8,7 +8,8 @@
 namespace pi::unicode {
 
 // The classes the tokenizer's split regex tells apart: \p{L}, \p{N}, \s and the rest.
-enum class CharClass : uint8_t { Other, Letter, Number, Space };
+// Mark: \p{M}, which only Qwen4's split pattern tells apart from Other.
+enum class CharClass : uint8_t { Other, Letter, Number, Space, Mark };
 
 struct ClassRange {
     uint32_t first, last;

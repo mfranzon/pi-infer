@@ -48,6 +48,12 @@ TEST(pretokenize_one_digit) { // Qwen's pattern: \p{N} instead of \p{N}{1,3}
     CHECK(preTokenize("x 7\xC2\xBD", 1) == (Pieces{"x", " ", "7", "\xC2\xBD"}));
 }
 
+TEST(pretokenize_marks_in_words) { // Qwen4's pattern: [\p{L}\p{M}]+; elsewhere a combining mark is "other"
+    const std::string_view text = "cafe\xCC\x81\xCC\x81! \xCC\x81x";   // U+0301 COMBINING ACUTE ACCENT
+    CHECK(preTokenize(text, 1, true) == (Pieces{"cafe\xCC\x81\xCC\x81", "!", " \xCC\x81x"}));
+    CHECK(preTokenize(text, 1, false) == (Pieces{"cafe", "\xCC\x81\xCC\x81!", " \xCC\x81", "x"}));
+}
+
 // Expected strings from HF tokenizers' normalizers.NFC().
 TEST(unicode_nfc) {
     CHECK(unicode::nfc("plain ascii") == "plain ascii");

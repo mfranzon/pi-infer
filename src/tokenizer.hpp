@@ -14,8 +14,10 @@ namespace pi {
 
 // The pieces the split regex cuts text into before BPE, in order and covering all of it:
 //   (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
-// with \p{N}{1,maxDigits}: 3 for LFM3, 1 for Qwen. Invalid UTF-8 bytes count as one "other" character each.
-std::vector<std::string_view> preTokenize(std::string_view text, size_t maxDigits = 3);
+// with \p{N}{1,maxDigits}: 3 for LFM3, 1 for Qwen. marksInWords (Qwen4) puts combining marks with letters,
+// [\p{L}\p{M}]+ and [^\s\p{L}\p{M}\p{N}]+; otherwise a mark is "other". Invalid UTF-8 bytes count as one "other"
+// character each.
+std::vector<std::string_view> preTokenize(std::string_view text, size_t maxDigits = 3, bool marksInWords = false);
 
 // Byte-level BPE from a Hugging Face tokenizer.json, giving the same ids as HF `tokenizers`.
 // Only the pipelines of LFM3 and Qwen are implemented (no normalizer or NFC, the split regex above with
@@ -38,7 +40,7 @@ public:
     bool isSpecial(int32_t id) const { return special_.at(id); }
     bool isAdded(int32_t id) const { return isAdded_.at(id); } // "<|im_end|>", "<think>", ...: not BPE text
     // The pieces this tokenizer's split regex cuts `text` into (before normalization).
-    std::vector<std::string_view> pieces(std::string_view text) const { return preTokenize(text, maxDigits_); }
+    std::vector<std::string_view> pieces(std::string_view text) const { return preTokenize(text, maxDigits_, marksInWords_); }
 
 private:
     struct StringHash {
@@ -65,6 +67,7 @@ private:
     bool ignoreMerges_ = false;
     bool nfc_ = false;
     size_t maxDigits_ = 3;
+    bool marksInWords_ = false;
     std::vector<AddedToken> added_;                   // longest first
     std::array<std::vector<uint16_t>, 256> addedByFirstByte_; // indices into added_
 };

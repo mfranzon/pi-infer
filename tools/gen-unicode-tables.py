@@ -1,13 +1,18 @@
 # Generates src/unicode_tables.cpp: the character classes the tokenizer's split regex uses
-# (\p{L}, \p{N}, \s, everything else), read from Hugging Face `tokenizers` itself so they match
+# (\p{L}, \p{N}, \s, \p{M}, everything else), read from Hugging Face `tokenizers` itself so they match
 # its regex engine's Unicode version exactly, not whatever Unicode version Python ships.
 #
-#   uv run --with tokenizers python -I tools/gen-unicode-tables.py <tokenizer.json> > src/unicode_tables.cpp
+#   uv run --with tokenizers python -I tools/gen-unicode-tables.py <tokenizer.json> <marks-tokenizer.json> \
+#       > src/unicode_tables.cpp
+#
+# <tokenizer.json> must be LFM3's: the number probe needs its \p{N}{1,3}. <marks-tokenizer.json> is Qwen4's, the
+# same pattern with combining marks inside words ([\p{L}\p{M}]+, [^\s\p{L}\p{M}\p{N}]+) and one-digit numbers.
 #
 # It probes the pre-tokenizer with small strings around every code point:
 #   "a" + c  -> one piece iff c is a letter     ([^\r\n\p{L}\p{N}]?\p{L}+ keeps going)
 #   "1" + c  -> one piece iff c is a number     (\p{N}{1,3})
 #   c + "!"  -> one piece iff c is "other" or the space U+0020 ( ?[^\s\p{L}\p{N}]+)
+#   "a" + c  -> one piece, with the marks tokenizer, for a letter or a mark: a mark if "other" above
 # and checks that the contraction rule (?i:'s|'t|'re|'ve|'m|'ll|'d) folds case the way
 # src/tokenizer.cpp assumes.
 
@@ -15,13 +20,14 @@ import sys
 
 from tokenizers import Tokenizer
 
-OTHER, LETTER, NUMBER, SPACE = 0, 1, 2, 3
-NAMES = {LETTER: "Letter", NUMBER: "Number", SPACE: "Space"}
+OTHER, LETTER, NUMBER, SPACE, MARK = 0, 1, 2, 3, 4
+NAMES = {LETTER: "Letter", NUMBER: "Number", SPACE: "Space", MARK: "Mark"}
 
 pre = Tokenizer.from_file(sys.argv[1]).pre_tokenizer
+marks_pre = Tokenizer.from_file(sys.argv[2]).pre_tokenizer
 
 
-def pieces(s):
+def pieces(s, pre=pre):
     return [s[a:b] for _, (a, b) in pre.pre_tokenize_str(s)]
 
 
@@ -38,6 +44,13 @@ def classify(c):
 codepoints = [cp for cp in range(0x110000) if not 0xD800 <= cp < 0xE000]
 classes = {cp: classify(chr(cp)) for cp in codepoints}
 classes[ord(" ")] = SPACE
+for cp in codepoints:
+    joins = len(pieces("a" + chr(cp), marks_pre)) == 1
+    if classes[cp] == LETTER:
+        assert joins, f"letter U+{cp:04X} does not join a word in the marks tokenizer"
+    elif joins:
+        assert classes[cp] == OTHER, f"U+{cp:04X} joins a word in the marks tokenizer"
+        classes[cp] = MARK
 
 # Contractions: only ASCII letters in either case, plus U+017F LONG S which case-folds to "s".
 def contraction(c, prefix, suffix):
