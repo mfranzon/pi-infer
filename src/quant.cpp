@@ -33,9 +33,6 @@ uint64_t tensorBytes(DType t, const std::vector<uint64_t> &shape) {
     return quantizedBytes(t, shape[0], shape[1]);
 }
 
-namespace {
-
-// One block of 32 weights: q and the scale, as stored (f16).
 uint16_t quantizeBlock(const float *w, DType t, Q4Scale mode, int8_t *q) {
     float amax = 0, extreme = 0;
     for (size_t i = 0; i < kQuantBlock; i++)
@@ -72,6 +69,8 @@ uint16_t quantizeBlock(const float *w, DType t, Q4Scale mode, int8_t *q) {
     }
     return best;
 }
+
+namespace {
 
 void quantizeRowGroup(const float *src, size_t cols, DType t, Q4Scale mode, uint8_t *dst) {
     const size_t blocks = cols / kQuantBlock, blockBytes = quantBlockBytes(t);

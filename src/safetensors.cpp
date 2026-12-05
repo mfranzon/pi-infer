@@ -18,6 +18,7 @@ static DType safetensorsDType(const std::string &name, const std::string &tensor
     if (name == "F32") return DType::F32;
     if (name == "F16") return DType::F16;
     if (name == "BF16") return DType::BF16;
+    if (name == "I64") return DType::I64;
     throw std::runtime_error("safetensors: unsupported dtype " + name + " of " + tensor);
 }
 

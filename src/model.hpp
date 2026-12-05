@@ -12,7 +12,8 @@
 #include <vector>
 
 // What the tools need from a model without knowing which one it is. A .pim file says which by its
-// config.json's model_type: "lfm3" (src/lfm3.hpp) or "qwen3" (src/qwen3.hpp).
+// config.json's model_type: "lfm3" (src/lfm3.hpp), "qwen3" (src/qwen3.hpp) or "qwen4_moe" (src/qwen4.hpp,
+// reference only).
 namespace pi {
 
 // A tensor of the model file, checked against the expected shape. Vectors are widened to f32.

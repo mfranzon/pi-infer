@@ -37,6 +37,9 @@ enum class Q4Scale {
     BestFit // the scale (from a small set around MaxAbs) with the least squared error
 };
 
+// One block of 32 weights (Q8 or Q4): its quants into q, its scale returned as stored (f16).
+uint16_t quantizeBlock(const float *w, DType t, Q4Scale mode, int8_t *q);
+
 // Quantizes `rows` rows of f32 (row-major) into `dst`, quantizedBytes(t, rows, cols) bytes.
 void quantizeMatrix(const float *src, size_t rows, size_t cols, DType t, uint8_t *dst, Q4Scale q4 = Q4Scale::BestFit);
 

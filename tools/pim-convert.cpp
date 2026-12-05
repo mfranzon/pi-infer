@@ -1,4 +1,5 @@
 // pim-convert <hf-model-folder> <out.pim> [--dtype bf16|f16|f32|q8|q4] [--head <dtype>] [--q4-scale maxabs|bestfit]
+// pim-convert <hf-model-folder> <out-prefix> --ngram [--dtype f32|bf16|q8|q4] [--nodes N] [--node K]
 //
 // Copies a Hugging Face model (safetensors and its text files) into one .pim file. Matrices take
 // --dtype (default bf16, lossless for bf16 checkpoints); the token embedding (the tied head) takes --head,
@@ -7,10 +8,16 @@
 // config.json and tokenizer.json are required; the tokenizer is loaded once to reject one this engine
 // would tokenize differently from HF. A model without chat_template.jinja whose tokenizer_config.json holds
 // the template as a string (Qwen3) gets it embedded as chat_template.jinja.
+//
+// --ngram writes Qwen4's PLE n-gram table instead, as one file per node (src/ngram_file.hpp):
+// <out-prefix>-node<k>.ngram holds node k's heads (of N, default 4), in --dtype (default bf16). --node K writes
+// only node K's file.
 
 #include "json.hpp"
 #include "model_file.hpp"
+#include "ngram_file.hpp"
 #include "quant.hpp"
+#include "qwen4.hpp"
 #include "safetensors.hpp"
 #include "strings.hpp"
 #include "tokenizer.hpp"
@@ -32,6 +39,7 @@ static constexpr const char *kEmbeddedFiles[] = {"config.json", "tokenizer.json"
 static constexpr const char *kEmbedding = "model.embed_tokens.weight";
 
 static DType targetDType(const SourceTensor &t, DType matrixType, DType headType) {
+    if (t.dtype == DType::I64) return DType::I64;
     if (t.shape.size() < 2 || t.numel() < kSmallTensor) return DType::F32;
     const DType type = t.name == kEmbedding ? headType : matrixType;
     if (isQuantized(type) && (t.shape.size() != 2 || !canQuantize(t.shape[0], t.shape[1])))
@@ -49,11 +57,35 @@ static void fillTensor(const SourceTensor &t, DType dtype, Q4Scale q4Scale, uint
     quantizeMatrix(f32.data(), t.shape[0], t.shape[1], dtype, dst, q4Scale);
 }
 
+static void writeNGramFiles(const std::string &folder, const std::string &prefix, DType dtype, int nodes, int only) {
+    const ModelFile model(folder);
+    const Qwen4Config config = Qwen4Config::fromJson(model.config());
+    if (config.pleLayer < 0) throw std::runtime_error("this model has no n-gram table");
+    const NGramTable table = loadNGramTable(model, config);
+    if (table.shards.empty()) throw std::runtime_error("the n-gram table is not in " + folder);
+    for (int node = 0; node < nodes; node++) {
+        if (only >= 0 && node != only) continue;
+        const NGramFileInfo info = ngramNodeRange(table.hash, uint32_t(table.cols), dtype, node, nodes);
+        const std::string path = prefix + "-node" + std::to_string(node) + ".ngram";
+        std::printf("%s: heads %u..%u, %llu rows of %u as %s, %.2f GB\n", path.c_str(), info.firstHead,
+            info.firstHead + info.headCount - 1, (unsigned long long)info.rowCount, info.cols, dtypeName(dtype),
+            double(info.fileBytes()) / 1e9);
+        writeNGramFile(path, info, [&](uint64_t row, float *out) { table.readRow(row, out); },
+            [](uint64_t done, uint64_t total) {
+                std::printf("\r%.1f%%", 100.0 * double(done) / double(total));
+                std::fflush(stdout);
+            });
+        std::printf("\n");
+    }
+}
+
 int main(int argc, char **argv) {
     std::string folder, outPath;
     DType matrixType = DType::BF16;
     std::optional<DType> headType;
     Q4Scale q4Scale = Q4Scale::BestFit;
+    bool ngram = false;
+    int nodes = 4, node = -1;
     try {
         for (int i = 1; i < argc; i++) {
             const std::string arg = argv[i];
@@ -64,14 +96,23 @@ int main(int argc, char **argv) {
                 if (v != "maxabs" && v != "bestfit") throw std::runtime_error("--q4-scale: maxabs or bestfit");
                 q4Scale = v == "maxabs" ? Q4Scale::MaxAbs : Q4Scale::BestFit;
             }
+            else if (arg == "--ngram") ngram = true;
+            else if (arg == "--nodes" && i + 1 < argc) nodes = std::stoi(argv[++i]);
+            else if (arg == "--node" && i + 1 < argc) node = std::stoi(argv[++i]);
             else if (folder.empty()) folder = arg;
             else if (outPath.empty()) outPath = arg;
             else throw std::runtime_error("unexpected argument: " + arg);
         }
         if (folder.empty() || outPath.empty()) {
             std::fprintf(stderr, "usage: pim-convert <hf-model-folder> <out.pim> [--dtype bf16|f16|f32|q8|q4] [--head <dtype>]\n"
-                                 "                   [--q4-scale maxabs|bestfit]\n");
+                                 "                   [--q4-scale maxabs|bestfit]\n"
+                                 "       pim-convert <hf-model-folder> <out-prefix> --ngram [--dtype f32|bf16|q8|q4] [--nodes N] [--node K]\n");
             return 2;
+        }
+        if (ngram) {
+            if (node >= nodes) throw std::runtime_error("--node must be below --nodes");
+            writeNGramFiles(folder, outPath, matrixType, nodes, node);
+            return 0;
         }
 
         std::vector<EmbeddedFile> files;

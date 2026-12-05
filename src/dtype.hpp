@@ -14,12 +14,14 @@ enum class DType : uint32_t {
     // Matrices only, in blocks with scales and rows packed for sdot: layout in quant.hpp.
     Q8 = 3,
     Q4 = 4,
+    // Small integer tensors only (Qwen4's n-gram hash constants), copied as they are.
+    I64 = 5,
 };
 
 size_t dtypeSize(DType t); // bytes per element; throws for Q8 and Q4, which have no per-element size
 const char *dtypeName(DType t);
 bool isValidDType(uint32_t raw);
-DType parseDType(std::string_view name); // "f32", "f16", "bf16", "q8", "q4"
+DType parseDType(std::string_view name); // "f32", "f16", "bf16", "q8", "q4" (not i64)
 
 inline float bf16ToF32(uint16_t h) {
     const uint32_t u = uint32_t(h) << 16;
@@ -51,7 +53,7 @@ inline uint16_t f32ToF16(float f) {
     return h;
 }
 
-// Elementwise conversion between F32, F16 and BF16.
+// Elementwise conversion between F32, F16 and BF16; any dtype with an element size to itself.
 void convertDType(const void *src, DType srcType, void *dst, DType dstType, size_t count);
 
 } // namespace pi

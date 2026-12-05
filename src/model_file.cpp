@@ -1,5 +1,6 @@
 #include "model_file.hpp"
 #include "quant.hpp"
+#include "safetensors.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -62,7 +63,49 @@ private:
 
 } // namespace
 
-ModelFile::ModelFile(const std::string &path) : file_(path) {
+ModelFile::ModelFile(const std::string &path) {
+    if (std::filesystem::is_directory(path)) openFolder(path);
+    else openPim(path);
+}
+
+ModelFile::~ModelFile() = default;
+ModelFile::ModelFile(ModelFile &&) noexcept = default;
+
+void ModelFile::addTensor(TensorInfo t) {
+    if (!index_.emplace(t.name, tensors_.size()).second)
+        throw std::runtime_error("model file: duplicate tensor " + t.name);
+    tensors_.push_back(std::move(t));
+}
+
+void ModelFile::openFolder(const std::string &path) {
+    namespace fs = std::filesystem;
+    static constexpr const char *kTextFiles[] = {"config.json", "tokenizer.json", "tokenizer_config.json",
+        "special_tokens_map.json", "generation_config.json", "chat_template.jinja"};
+    for (const char *name : kTextFiles) {
+        for (const fs::path &dir : {fs::path(path), fs::path(path) / "tokenizer-compat"}) {
+            if (!fs::exists(dir / name)) continue;
+            folderFiles_.push_back(std::make_unique<std::string>(readTextFile((dir / name).string())));
+            files_.emplace_back(name, *folderFiles_.back());
+            break;
+        }
+    }
+    config_ = json::parse(file("config.json"));
+    folder_ = std::make_unique<SafeTensorsModel>(path);
+    for (const SourceTensor &s : folder_->tensors()) {
+        TensorInfo t;
+        t.name = s.name;
+        t.dtype = s.dtype;
+        t.shape = s.shape;
+        t.nbytes = s.nbytes;
+        t.data = s.data;
+        size_ += t.nbytes;
+        addTensor(std::move(t));
+    }
+}
+
+void ModelFile::openPim(const std::string &path) {
+    file_ = MappedFile(path);
+    size_ = file_.size();
     Reader r(file_.data(), file_.size());
     if (r.text(4) != std::string(kModelMagic, 4)) throw std::runtime_error("not a .pim model file: " + path);
     const uint32_t version = r.get<uint32_t>();
@@ -102,9 +145,8 @@ ModelFile::ModelFile(const std::string &path) : file_(path) {
             throw std::runtime_error("model file: quantized tensor is not a matrix: " + t.name);
         if ((isQuantized(t.dtype) && !canQuantize(t.shape[0], t.shape[1])) || t.nbytes != tensorBytes(t.dtype, t.shape))
             throw std::runtime_error("model file: size does not match shape of " + t.name);
-        if (!index_.emplace(t.name, tensors_.size()).second)
-            throw std::runtime_error("model file: duplicate tensor " + t.name);
-        tensors_.push_back(std::move(t));
+        t.data = file_.data() + dataOffset_ + t.offset;
+        addTensor(std::move(t));
     }
     if (r.position() > dataOffset_) throw std::runtime_error("model file: header overlaps data");
 }

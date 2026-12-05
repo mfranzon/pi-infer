@@ -23,10 +23,13 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 folder, name = sys.argv[1], sys.argv[2]
 torch.manual_seed(0)
 tok = AutoTokenizer.from_pretrained(folder, trust_remote_code=True)
-model = AutoModelForCausalLM.from_pretrained(
-    folder, dtype=torch.float32, trust_remote_code=True, attn_implementation="eager"
+model, loading = AutoModelForCausalLM.from_pretrained(
+    folder, dtype=torch.float32, trust_remote_code=True, attn_implementation="eager", output_loading_info=True
 )
+# a weight HF did not find would be silently initialised at random
+assert not loading["missing_keys"] and not loading["mismatched_keys"], loading
 model.eval()
+text_model = getattr(model.model, "language_model", model.model)  # Qwen4 nests the text model
 
 LONG = (
     "The Raspberry Pi 5 is a single-board computer built around a Broadcom BCM2712, a quad-core Arm "
@@ -41,8 +44,13 @@ PROMPTS = [
     "def fibonacci(n):\n    if n < 2:\n        return n\n    return",
     LONG,
 ]
+# An end-of-text token inside the prompt: Qwen4's n-gram hash treats it and everything before it as cut off.
+if getattr(model.config.get_text_config(), "ple_layer_ids", None):
+    eos = model.config.get_text_config().eos_token_id
+    eos = tok.convert_ids_to_tokens(eos[0] if isinstance(eos, list) else eos)
+    PROMPTS.append(f"The first document ends here.{eos}A second one begins, and then{eos}{eos}x")
 TOP_K = 16
-VOCAB = model.config.vocab_size
+VOCAB = model.config.get_text_config().vocab_size
 FIXED_IDS = sorted({i for i in [0, 1, 2, 10, 100, 1000, 5000, 20000, 50000, 90000, len(tok) - 1, len(tok),
                                 VOCAB - 1000, VOCAB - 1] if 0 <= i < VOCAB})
 GREEDY_TOKENS = 12
@@ -63,7 +71,7 @@ def logits_entry(logits, pos):
 layer_outputs = []
 hooks = [
     layer.register_forward_hook(lambda module, args, output: layer_outputs.append(output[0, -1].clone()))
-    for layer in model.model.layers
+    for layer in text_model.layers
 ]
 
 cases = []

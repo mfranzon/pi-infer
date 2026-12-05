@@ -10,6 +10,7 @@ size_t dtypeSize(DType t) {
     case DType::F32: return 4;
     case DType::F16: return 2;
     case DType::BF16: return 2;
+    case DType::I64: return 8;
     case DType::Q8:
     case DType::Q4: break;
     }
@@ -23,12 +24,13 @@ const char *dtypeName(DType t) {
     case DType::BF16: return "bf16";
     case DType::Q8: return "q8";
     case DType::Q4: return "q4";
+    case DType::I64: return "i64";
     }
     return "?";
 }
 
 bool isValidDType(uint32_t raw) {
-    return raw <= uint32_t(DType::Q4);
+    return raw <= uint32_t(DType::I64);
 }
 
 DType parseDType(std::string_view name) {

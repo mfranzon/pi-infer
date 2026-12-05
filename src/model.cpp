@@ -2,6 +2,7 @@
 #include "dtype.hpp"
 #include "lfm3.hpp"
 #include "qwen3.hpp"
+#include "qwen4.hpp"
 
 #include <stdexcept>
 
@@ -36,6 +37,7 @@ std::unique_ptr<ReferenceModel> createReference(const ModelFile &model, int maxP
     const std::string &type = model.config()["model_type"].asString();
     if (type == "lfm3") return std::make_unique<Lfm3Reference>(model, maxPositions);
     if (type == "qwen3") return std::make_unique<Qwen3Reference>(model, maxPositions);
+    if (type == "qwen4_moe") return std::make_unique<Qwen4Reference>(model, maxPositions);
     throw std::runtime_error("unsupported model_type " + type);
 }
 

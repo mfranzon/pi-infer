@@ -410,6 +410,116 @@ and Local Office, on the Mac and on a Pi. Then, if the context matters, the int8
 Exit: Qwen3-4B q4 on one Pi with HF-identical tokenization and chat format, logits checked against HF on the
 Mac, decode within 10% of its bandwidth floor and faster than dllama's q40, served by `pim-serve`.
 
+## Milestone 9: Qwen4-35B-A3B on four Pis
+
+Written 2026-12-04. Third model: `Qwen/Qwen4-35B-A3B`, text only. It depends on milestone 7: the model does not
+fit on fewer than four Pis, so it needs the links measured, an all-reduce, and **pi1 and pi4 on their own
+supplies**. Numbers marked *estimate* are arithmetic until measured. The n-gram table's lookup is worked out
+and verified in [qwen4-ngram-lookup.md](qwen4-ngram-lookup.md).
+
+**The model** (HF `config.json` and `modeling_qwen4_moe.py`, transformers 5.26.0.dev0). 56.8 G weights are
+stored, but only ~3.3 G are used per token.
+
+| Part | Weights | Per token |
+|---|---|---|
+| Routed experts: 40 layers × 256, SwiGLU 2048 → 512 | 32.2 G | 8 per layer, ~1.0 G |
+| N-gram (PLE) table, before layer index 1 | 20.5 G | 16 rows of 128, no product |
+| Gated DeltaNet ×30, attention ×10, 4-stream hyper-connections, shared expert, routers, PLE projections | ~1.8 G | all |
+| Embedding, untied head (vocabulary 248 320) | 0.5 G + 0.5 G | 1 row + all |
+| MTP head, vision encoder | 0.9 G + 0.5 G | skipped |
+
+What is new compared with LFM3 and Qwen3:
+- Gated DeltaNet linear attention. `../pi-engine/src/graphs/qwen35-graph.cpp` (Qwen 3.5) is a working example.
+- Mixture of experts with top-8 routing and a sigmoid-gated shared expert.
+- The residual is 4 streams of 2048 (`hc_count`). Each block mixes them down through a rank-256 gate and
+  injects its output back with per-stream weights.
+- The PLE layer: a hashed bigram/trigram lookup, a gate per stream, and a dilated depthwise conv.
+- Attention with a sigmoid output gate, partial RoPE (64 of 256 dims, interleaved mrope sections), and only
+  2 KV heads.
+- The sparse-attention indexer can wait. It keeps at most 2048 tokens (`indexer_budget`), so below that
+  context attention is exact without it.
+- A 248k-vocabulary tokenizer with tiktoken-style merges (`tokenizer-compat/tokenizer.json`), plus a new chat
+  template.
+
+**Memory decides the format** (*estimate*). A Pi has 3.2–3.7 GB for us, ~14 GB over four.
+- Experts at q4 are 18 GB, so they do not fit. They need ~2.5 bits per weight: 2 bits plus an f16 scale per
+  32 weights is 10.1 GB, 2.5 GB per node.
+- Everything else at q4 is ~1 GB, split four ways.
+- Embedding rows are read from disk, like the n-gram table.
+- That is ~2.9 GB per node. It does not fit on three nodes.
+- Quality at 2.5 bits is the main risk. For reference, Unsloth's IQ2_XS has KL 0.16 and 85% top-1 against
+  bf16. Ways to win some back:
+  - per-block importance scales
+  - q4 for the shared expert and the most-used experts
+  - pruning rarely routed experts and spending the bytes on the rest
+
+**Split across nodes** (*estimate*):
+- Each node owns 64 experts per layer.
+- DeltaNet and the shared expert are split by head (16 key and 32 value heads over 4).
+- The 10 attention layers are split by query head, with the 2 KV heads replicated: their cache is 20 KB per
+  position for the whole model.
+- The head is split by vocabulary.
+- The n-gram table is split by hash head: 4 heads, 4 reads per token and 2.9 GB of q4 rows per node, read with
+  `pread`, not mmap.
+- ~2 all-reduces per layer, ~80 per token.
+- Per token, a node reads ~0.35–0.45 GB: ~30–40 ms at the measured 12 GB/s, plus the syncs.
+- Ceiling ~15 tok/s; target ~8.
+
+**9.0 Oracle and model files.** In progress.
+- ✅ `ModelFile` also opens a Hugging Face folder in place: the safetensors mapped, the text files read (also
+  from `tokenizer-compat/`). Tools taking a `.pim` take the folder too, so the f32 reference runs on the 114 GB
+  bf16 checkpoint without a second copy.
+- ✅ `DType::I64` for the PLE hash constants, which the checkpoint stores.
+- ✅ The bf16 checkpoint is in `../pi-engine/models/qwen4-35b-a3b` (33 shards, 106 GiB).
+- ✅ **The n-gram table as one file per node** (`src/ngram_file.hpp`): `pim-convert <folder> <prefix> --ngram
+  [--dtype f32|bf16|q8|q4] [--nodes 4] [--node K]` writes `<prefix>-node<k>.ngram`, node k's heads (4 of 16):
+  a contiguous range of rows, each row whole inside a 4 KiB page, so a lookup is one `pread` of one page.
+  Rows are f32, bf16, q8 (34 B per 32) or q4 (18 B per 32, ggml's q4_0 layout with the best-fit scale).
+  - `pim-reference --ngram a,b,c,d` reads the table from those files. The reference checks that together they
+    hold each head exactly once, and that every file's rows are its heads' rows in this model.
+  - Check: the tiny model through 4 (and 2) f32 node files gives the same 8.34e-7 against HF as with the table in
+    the model. Missing, overlapping and truncated files are refused.
+  - The real table at q4: four files of 2.93 GB (heads 4n..4n+3, ~40.0M rows each) in 90 s on the Mac. 20k
+    random rows per file read back equal to the checkpoint's row encoded on its own. Relative RMS error of a
+    row against bf16: 0.0815. Whether that costs quality shows only once the full model runs (9.1); q8 (5.4 GB
+    per node) is the fallback.
+
+**9.1 f32 reference.** `src/qwen4.hpp` (`Qwen4Reference`).
+- ✅ **Tiny random model against HF.** `tools/gen-qwen4-tiny.py` writes a random Qwen4 in the checkpoint's own
+  layout (fused experts, the n-gram table in shards): 4 layers, 8 experts, the real vocabulary and tokenizer.
+  `tools/gen-reference.py`, pinned to transformers 5.26.0 (whose modeling file equals main's), now refuses to
+  run if HF finds no weight to load. For PLE models it adds a 4th prompt with `<|endoftext|>` inside, which
+  exercises the n-gram hash's EOS cut.
+  - `make check-reference MODEL=models/qwen4-tiny REFERENCE=tests/data/qwen4-tiny-reference.json`: 4 prompts
+    (29, 19, 388, 17 tokens). Max logit difference **8.3e-7**, every layer's output within tolerance, greedy
+    identical.
+  - Breaking it is caught each time (66–128 of the checked logits fail, 0.11–0.75 apart). The breaks tried:
+    PLE conv dropped, its dilation dropped, gate sign dropped, EOS cut dropped, RoPE over the whole head,
+    DeltaNet decay dropped, top-k not renormalised, attention output gate dropped, shared-expert gate dropped,
+    the stream mixer's 1/hc dropped.
+  - LFM3's check is unchanged (2.98e-4).
+- Positions are capped at `indexer_budget` (2048). Up to there the sparse attention keeps every token, so
+  full attention is exact.
+- Still to do: the truncated real model against HF, and the full model through our reference, once the
+  checkpoint is here.
+
+**9.2 The 2-bit expert format and its kernel.**
+- A q2 format packed four rows interleaved for `sdot`, as for q4/q8.
+- `pim-quality` against the full f32 reference on the Mac picks the format by its KL divergence, measured on
+  the experts alone.
+
+**9.3 One-node engine.** `Qwen4Engine`, on a truncated real model that fits one Pi: ~8 layers at q2,
+~2 GB. Decode and prefill are checked against the truncated reference, as in 8.3.
+
+**9.4 Four nodes.** The split above, on milestone 7's all-reduce. The check is logits equal to the one-node
+engine on the truncated model, then the full model's quality against the Mac reference.
+
+**9.5 Speed, then serving.** The bench against the ~30–40 ms per-node floor, then the chat format and
+`pim-serve`.
+
+Exit: Qwen4-35B-A3B on four Pis with HF-identical tokenization and chat format, the 2-bit quality measured
+against bf16, and decode speed measured against its floor.
+
 ## Open questions
 
 - Why does bandwidth drop with threads (DRAM bank/page conflicts between streams)? Worth trying: fewer
