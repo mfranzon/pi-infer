@@ -500,8 +500,21 @@ What is new compared with LFM3 and Qwen3:
   - LFM3's check is unchanged (2.98e-4).
 - Positions are capped at `indexer_budget` (2048). Up to there the sparse attention keeps every token, so
   full attention is exact.
-- Still to do: the truncated real model against HF, and the full model through our reference, once the
-  checkpoint is here.
+- ✅ **Truncated real model against HF.** `tools/gen-qwen4-truncated.py` keeps real layers 0, 1 (the PLE layer)
+  and 3 (attention), renumbered, with the real embedding, final mixer and head: 3.6 G weights, ~15 GB as f32 in
+  HF. It leaves the 41 GB table out. HF builds a tiny stand-in table, which `gen-reference.py --ngram-table
+  <checkpoint>` replaces with one that reads the rows it asks for from the checkpoint. Only the storage changes;
+  the hash buffers are the checkpoint's own, and the script asserts that.
+  - `pim-reference models/qwen4-truncated --check tests/data/qwen4-truncated-reference.json --ngram <the 4 bf16
+    node files>`: 4 prompts, max logit difference **2.4e-5** (logits up to 4.5), greedy identical.
+  - The same through q8 node files: most positions 0.005–0.01 off, two at 0.13–0.15. Through q4: up to 0.34,
+    and 11 of the 77 recorded positions change their argmax (none with q8).
+    In 3 layers the n-gram layer weighs far more than in 40, so this does not settle the table's format. The
+    gates are all strongly negative, so the signed sqrt is not what amplifies errors. The conv branch rmsnorms
+    the gated value back to unit scale, so a row's relative error passes through it undamped. The spikes are
+    probably MoE routing flips; not checked.
+- Still to do: the full model through our reference (experts paged from the SSD), and with it the table's
+  format by quality over many tokens (bf16 vs q8 vs q4), not by logits at a few positions.
 
 **9.2 The 2-bit expert format and its kernel.**
 - A q2 format packed four rows interleaved for `sdot`, as for q4/q8.

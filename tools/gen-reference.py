@@ -13,23 +13,75 @@
 # rows no tokenizer id reaches), and the log-sum-exp over the whole vocabulary. For the first
 # prompt also a greedy continuation, and each layer's output at the last position (first values and
 # RMS) to find where a mismatch starts.
+#
+# --ngram-table <qwen4-checkpoint-folder>: for a Qwen4 model without its n-gram table (tools/gen-qwen4-truncated.py),
+# HF's embedding of the table is replaced by one that reads the rows it is asked for from that checkpoint's shards.
+# Only the storage changes: the hash, and everything done with the rows, stay HF's.
 
 import json
 import sys
+from pathlib import Path
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-folder, name = sys.argv[1], sys.argv[2]
+args = sys.argv[1:]
+ngram_table = None
+if "--ngram-table" in args:
+    i = args.index("--ngram-table")
+    ngram_table = Path(args[i + 1])
+    del args[i : i + 2]
+folder, name = args[0], args[1]
 torch.manual_seed(0)
 tok = AutoTokenizer.from_pretrained(folder, trust_remote_code=True)
 model, loading = AutoModelForCausalLM.from_pretrained(
     folder, dtype=torch.float32, trust_remote_code=True, attn_implementation="eager", output_loading_info=True
 )
 # a weight HF did not find would be silently initialised at random
-assert not loading["missing_keys"] and not loading["mismatched_keys"], loading
+missing = set(loading["missing_keys"])
+if ngram_table:
+    missing = {k for k in missing if not k.endswith("ngram_embedding.weight")}
+assert not missing and not loading["mismatched_keys"], loading
 model.eval()
 text_model = getattr(model.model, "language_model", model.model)  # Qwen4 nests the text model
+
+
+class CheckpointRows(torch.nn.Module):
+    """Qwen4's n-gram table, its rows read from the checkpoint's shards when asked for (82 GB as float32)."""
+
+    def __init__(self, folder, layer):
+        super().__init__()
+        from safetensors import safe_open
+
+        prefix = f"model.language_model.layers.{layer}.ple.ple_embedding.ngram_embedding.shard_"
+        weight_map = json.loads((folder / "model.safetensors.index.json").read_text())["weight_map"]
+        self.shards, self.files = [], {}
+        while (key := f"{prefix}{len(self.shards)}.weight") in weight_map:
+            file = weight_map[key]
+            if file not in self.files:
+                self.files[file] = safe_open(folder / file, framework="pt")
+            self.shards.append(self.files[file].get_slice(key))
+        assert self.shards, f"no n-gram table in {folder}"
+        self.rows_per_shard = self.shards[0].get_shape()[0]
+        self.register_buffer("weight", torch.empty(0), persistent=False)  # HF reads its device
+
+    def forward(self, ids):
+        rows = []
+        for i in ids.reshape(-1).tolist():
+            shard, row = divmod(i, self.rows_per_shard)
+            rows.append(self.shards[shard][row : row + 1].float())
+        return torch.cat(rows).reshape(*ids.shape, -1)
+
+
+if ngram_table:
+    real = json.loads((ngram_table / "config.json").read_text())["text_config"]
+    ple_layer = real["ple_layer_ids"][0] - 1
+    (embedding,) = [m for n, m in text_model.named_modules() if n.endswith("ple_embedding")]
+    rows = CheckpointRows(ngram_table, ple_layer)
+    # the hash buffers must be the checkpoint's, not the ones HF computed for the small stand-in table
+    end = (embedding.ngram_heads_offsets[-1] + embedding.ngram_heads_vocab_sizes[-1]).item()
+    assert len(rows.shards) * rows.rows_per_shard >= end > 1e8, end
+    embedding.ngram_embedding = rows
 
 LONG = (
     "The Raspberry Pi 5 is a single-board computer built around a Broadcom BCM2712, a quad-core Arm "
