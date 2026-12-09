@@ -34,8 +34,7 @@ std::vector<float> loadOffsetNorm(const ModelFile &model, const std::string &nam
 Matrix expertMatrix(const ModelFile &model, const std::string &name, size_t expert, size_t experts, size_t rows, size_t cols) {
     const TensorInfo &t = model.tensor(name);
     require(t.shape == std::vector<uint64_t>{experts, rows, cols}, "unexpected shape of " + name);
-    require(!isQuantized(t.dtype), "quantized experts are not supported yet: " + name);
-    return Matrix{model.data(t) + expert * rows * cols * dtypeSize(t.dtype), t.dtype, rows, cols};
+    return Matrix{model.data(t) + expert * tensorBytes(t.dtype, {rows, cols}), t.dtype, rows, cols};
 }
 
 std::vector<uint64_t> loadI64(const ModelFile &model, const std::string &name, size_t n) {
@@ -427,6 +426,32 @@ void Qwen4Reference::attention(Attention &l, const std::vector<float> &x, std::v
     product(l.o, attended, out);
 }
 
+void Qwen4Reference::quantizeExperts(DType gateUp, DType down) {
+    for (DType t : {gateUp, down}) require(isQuantized(t), "quantizeExperts: not a quantized dtype");
+    for (const Layer &l : layers_)
+        require(!isQuantized(l.moe.gateUp[0].dtype) && !isQuantized(l.moe.down[0].dtype), "the experts are quantized already");
+    expertTypes_ = {gateUp, down};
+    for (Layer &l : layers_) {
+        l.moe.qGateUp.assign(l.moe.gateUp.size(), {});
+        l.moe.qDown.assign(l.moe.down.size(), {});
+    }
+}
+
+// Expert e's matrix as the model computes it: the checkpoint's, or its quantization (made on first use).
+Matrix Qwen4Reference::expert(const Moe &l, size_t e, bool down) const {
+    const Matrix &src = down ? l.down[e] : l.gateUp[e];
+    if (!expertTypes_) return src;
+    std::vector<uint8_t> &packed = down ? l.qDown[e] : l.qGateUp[e];
+    const DType t = down ? expertTypes_->second : expertTypes_->first;
+    if (packed.empty()) {
+        std::vector<float> f32(src.rows * src.cols);
+        convertDType(src.data, src.dtype, f32.data(), DType::F32, f32.size());
+        packed.resize(quantizedBytes(t, src.rows, src.cols));
+        quantizeMatrix(f32.data(), src.rows, src.cols, t, packed.data());
+    }
+    return Matrix{packed.data(), t, src.rows, src.cols};
+}
+
 void Qwen4Reference::moe(const Moe &l, const std::vector<float> &x, std::vector<float> &out) {
     const Qwen4Config &c = config_;
     const size_t d = c.hiddenSize, ff = c.moeIntermediate, sf = c.sharedIntermediate;
@@ -450,9 +475,9 @@ void Qwen4Reference::moe(const Moe &l, const std::vector<float> &x, std::vector<
     for (int i = 0; i < c.expertsPerToken; i++) {
         const int e = order[i];
         const double w = c.normTopK ? probs[e] / chosen : probs[e];
-        product(l.gateUp[e], x, gu);
+        product(expert(l, size_t(e), false), x, gu);
         for (size_t j = 0; j < ff; j++) act[j] = ref::silu(gu[j]) * gu[ff + j];
-        product(l.down[e], act, y);
+        product(expert(l, size_t(e), true), act, y);
         for (size_t j = 0; j < d; j++) sum[j] += w * y[j];
     }
 

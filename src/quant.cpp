@@ -1,4 +1,5 @@
 #include "quant.hpp"
+#include "quant_lowbit.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -8,20 +9,35 @@
 
 namespace pi {
 
-bool isQuantized(DType t) { return t == DType::Q8 || t == DType::Q4; }
+namespace {
+bool isSuperBlock(DType t) { return t == DType::Q2K || t == DType::Q3K; }
+bool isLowBit(DType t) { return t == DType::Q2 || isSuperBlock(t); }
+} // namespace
+
+bool isQuantized(DType t) { return t == DType::Q8 || t == DType::Q4 || isLowBit(t); }
 
 bool canQuantize(size_t rows, size_t cols) { return rows > 0 && rows % kQuantRows == 0 && cols > 0 && cols % kQuantBlock == 0; }
+
+bool canQuantize(DType t, size_t rows, size_t cols) {
+    return canQuantize(rows, cols) && (!isSuperBlock(t) || cols % kSuperBlock == 0);
+}
 
 size_t quantBlockBytes(DType t) {
     if (t == DType::Q8) return kQuantRows * kQuantBlock;
     if (t == DType::Q4) return kQuantRows * kQuantBlock / 2;
+    if (t == DType::Q2 || t == DType::Q2K) return kQuantRows * kQuantBlock / 4;
+    if (t == DType::Q3K) return kQuantRows * kQuantBlock * 3 / 8;
     throw std::runtime_error("not a quantized dtype");
 }
 
-size_t rowGroupBytes(DType t, size_t cols) { return cols / kQuantBlock * (quantBlockBytes(t) + kQuantRows * 2); }
+size_t rowGroupBytes(DType t, size_t cols) {
+    if (t == DType::Q2K) return cols / kSuperBlock * kQ2kSuperBytes;
+    if (t == DType::Q3K) return cols / kSuperBlock * kQ3kSuperBytes;
+    return cols / kQuantBlock * (quantBlockBytes(t) + kQuantRows * 2);
+}
 
 size_t quantizedBytes(DType t, size_t rows, size_t cols) {
-    if (!canQuantize(rows, cols)) throw std::runtime_error("cannot quantize a matrix of this shape");
+    if (!canQuantize(t, rows, cols)) throw std::runtime_error("cannot quantize a matrix of this shape");
     return rows / kQuantRows * rowGroupBytes(t, cols);
 }
 
@@ -29,8 +45,9 @@ uint64_t tensorBytes(DType t, const std::vector<uint64_t> &shape) {
     uint64_t numel = 1;
     for (uint64_t d : shape) numel *= d;
     if (!isQuantized(t)) return numel * dtypeSize(t);
-    if (shape.size() != 2) throw std::runtime_error("a quantized tensor must be a matrix");
-    return quantizedBytes(t, shape[0], shape[1]);
+    if (shape.size() < 2) throw std::runtime_error("a quantized tensor must be a matrix");
+    const size_t n = shape.size();
+    return numel / (shape[n - 2] * shape[n - 1]) * quantizedBytes(t, shape[n - 2], shape[n - 1]);
 }
 
 uint16_t quantizeBlock(const float *w, DType t, Q4Scale mode, int8_t *q) {
@@ -73,6 +90,10 @@ uint16_t quantizeBlock(const float *w, DType t, Q4Scale mode, int8_t *q) {
 namespace {
 
 void quantizeRowGroup(const float *src, size_t cols, DType t, Q4Scale mode, uint8_t *dst) {
+    if (isLowBit(t)) {
+        quantizeRowGroupLowBit(src, cols, t, dst);
+        return;
+    }
     const size_t blocks = cols / kQuantBlock, blockBytes = quantBlockBytes(t);
     uint16_t *scales = reinterpret_cast<uint16_t *>(dst + blocks * blockBytes);
     int8_t q[kQuantRows][kQuantBlock];
@@ -98,7 +119,8 @@ void quantizeRowGroup(const float *src, size_t cols, DType t, Q4Scale mode, uint
 } // namespace
 
 void quantizeMatrix(const float *src, size_t rows, size_t cols, DType t, uint8_t *dst, Q4Scale q4) {
-    const size_t groups = quantizedBytes(t, rows, cols) / rowGroupBytes(t, cols);
+    const size_t groups = rows / kQuantRows;
+    quantizedBytes(t, rows, cols); // throws for a shape this dtype cannot take
     const size_t groupBytes = rowGroupBytes(t, cols);
     const size_t threads = std::min<size_t>(std::max(1u, std::thread::hardware_concurrency()), groups);
     std::vector<std::thread> pool;
@@ -111,6 +133,10 @@ void quantizeMatrix(const float *src, size_t rows, size_t cols, DType t, uint8_t
 }
 
 void dequantizeRowGroup(const uint8_t *matrix, DType t, size_t cols, size_t group, float *out) {
+    if (isLowBit(t)) {
+        dequantizeRowGroupLowBit(matrix + group * rowGroupBytes(t, cols), t, cols, out);
+        return;
+    }
     const size_t blocks = cols / kQuantBlock, blockBytes = quantBlockBytes(t);
     const uint8_t *base = matrix + group * rowGroupBytes(t, cols);
     const uint16_t *scales = reinterpret_cast<const uint16_t *>(base + blocks * blockBytes);

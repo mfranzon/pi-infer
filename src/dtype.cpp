@@ -12,7 +12,10 @@ size_t dtypeSize(DType t) {
     case DType::BF16: return 2;
     case DType::I64: return 8;
     case DType::Q8:
-    case DType::Q4: break;
+    case DType::Q4:
+    case DType::Q2:
+    case DType::Q2K:
+    case DType::Q3K: break;
     }
     throw std::runtime_error(std::string("no element size for dtype ") + dtypeName(t));
 }
@@ -25,12 +28,15 @@ const char *dtypeName(DType t) {
     case DType::Q8: return "q8";
     case DType::Q4: return "q4";
     case DType::I64: return "i64";
+    case DType::Q2: return "q2";
+    case DType::Q2K: return "q2k";
+    case DType::Q3K: return "q3k";
     }
     return "?";
 }
 
 bool isValidDType(uint32_t raw) {
-    return raw <= uint32_t(DType::I64);
+    return raw <= uint32_t(DType::Q3K);
 }
 
 DType parseDType(std::string_view name) {
@@ -39,6 +45,9 @@ DType parseDType(std::string_view name) {
     if (name == "bf16") return DType::BF16;
     if (name == "q8") return DType::Q8;
     if (name == "q4") return DType::Q4;
+    if (name == "q2") return DType::Q2;
+    if (name == "q2k") return DType::Q2K;
+    if (name == "q3k") return DType::Q3K;
     throw std::runtime_error("unknown dtype: " + std::string(name));
 }
 

@@ -15,6 +15,12 @@
 // it greedily for N tokens (default 128) and the candidates are fed the same answer, so the comparison
 // covers text the model itself produces.
 //
+// A Qwen4 model written <model>#experts=<dtype>[,<down dtype>] computes its routed experts at that low-bit
+// format (q2, q2k, q3k, q4, q8), quantized from the checkpoint's weights as they are first used, so a
+// bf16 checkpoint measures the experts' format alone; the second dtype is for the down projections (default:
+// the same). The quantized experts stay in memory (q2k: 9.6 GB of the full model), so run big models one
+// candidate at a time. Fragments combine: <model>#ngram=<prefix>#experts=q2k.
+//
 // A Qwen4 model written <model>#ngram=<prefix> reads its n-gram table from <prefix>-node0.ngram, -node1, ...
 // (pim-convert --ngram), so the table's formats compare like the weights'.
 
@@ -29,6 +35,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 
 using namespace pi;
@@ -147,10 +154,22 @@ int main(int argc, char **argv) {
             const bool kernels = p.rfind("kernels:", 0) == 0, engine = p.rfind("engine:", 0) == 0;
             const bool batched = p.rfind("prefill:", 0) == 0;
             const size_t prefix = kernels ? 8 : engine ? 7 : batched ? 8 : 0;
-            const size_t hash = p.find("#ngram=");
+            const size_t hash = p.find('#');
             std::vector<std::string> ngramFiles;
-            if (hash != std::string::npos) {
-                const std::string ngram = p.substr(hash + 7);
+            std::optional<std::pair<DType, DType>> experts;
+            for (size_t at = hash; at != std::string::npos;) {
+                const size_t next = p.find('#', at + 1);
+                const std::string fragment = p.substr(at + 1, next == std::string::npos ? next : next - at - 1);
+                at = next;
+                if (fragment.rfind("experts=", 0) == 0) {
+                    const std::string spec = fragment.substr(8);
+                    const size_t comma = spec.find(',');
+                    const DType gateUp = parseDType(spec.substr(0, comma));
+                    experts = {gateUp, comma == std::string::npos ? gateUp : parseDType(spec.substr(comma + 1))};
+                    continue;
+                }
+                if (fragment.rfind("ngram=", 0) != 0) throw std::runtime_error(p + ": unknown fragment #" + fragment);
+                const std::string ngram = fragment.substr(6);
                 for (int k = 0; std::filesystem::exists(ngram + "-node" + std::to_string(k) + ".ngram"); k++)
                     ngramFiles.push_back(ngram + "-node" + std::to_string(k) + ".ngram");
                 if (ngramFiles.empty()) throw std::runtime_error("no " + ngram + "-node0.ngram");
@@ -164,6 +183,11 @@ int main(int argc, char **argv) {
             } else {
                 m.reference = createReference(*m.file);
                 m.reference->useKernels = kernels;
+            }
+            if (experts) {
+                auto *qwen4 = dynamic_cast<Qwen4Reference *>(m.reference.get());
+                if (!qwen4) throw std::runtime_error(p + ": #experts= is for the Qwen4 reference");
+                qwen4->quantizeExperts(experts->first, experts->second);
             }
             if (!ngramFiles.empty()) {
                 auto *qwen4 = dynamic_cast<Qwen4Reference *>(m.reference.get());

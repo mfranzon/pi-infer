@@ -1,4 +1,5 @@
 #include "kernels.hpp"
+#include "kernels_lowbit.hpp"
 #include "quant.hpp"
 
 #include <arm_neon.h>
@@ -250,6 +251,7 @@ void matvecRowGroups(const Matrix &w, const QuantizedActivations &x, size_t grou
     if (x.size != w.cols) throw std::runtime_error("matvec: activation size does not match the matrix");
     if (w.dtype == DType::Q4) matvecQ4(w, x, groupBegin, groupEnd, y);
     else if (w.dtype == DType::Q8) matvecQ8(w, x, groupBegin, groupEnd, y);
+    else if (matvecLowBit(w, x, groupBegin, groupEnd, y)) {}
     else throw std::runtime_error(std::string("matvec: no kernel for ") + dtypeName(w.dtype));
 }
 

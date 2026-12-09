@@ -88,6 +88,11 @@ public:
     // Reads the n-gram table from these files (pim-convert --ngram) instead of the model file. Together they
     // must hold every head once.
     void useNGramFiles(const std::vector<std::string> &paths);
+    // Computes the routed experts at these quantized dtypes (gate_up, down) whatever the model file holds:
+    // each expert is quantized from the checkpoint's weights when first used and kept (the 40 x 256 experts
+    // of Qwen4-35B-A3B end up at 9.6 GB as q2k). The rest of the model is untouched, so the difference to
+    // the unquantized run is the experts' format alone.
+    void quantizeExperts(DType gateUp, DType down);
 
 private:
     struct Mixer {
@@ -108,6 +113,7 @@ private:
     struct Moe {
         Matrix router, sharedGate, sharedUp, sharedDown, sharedExpertGate;
         std::vector<Matrix> gateUp, down; // per expert
+        mutable std::vector<std::vector<uint8_t>> qGateUp, qDown; // quantizeExperts: made on first use
     };
     struct Layer {
         Mixer attnMix, mlpMix;
@@ -130,6 +136,7 @@ private:
     void mix(const Mixer &m, const std::vector<float> &h, std::vector<float> &x, float inject[]) const;
     void deltaNet(DeltaNet &l, const std::vector<float> &x, std::vector<float> &out);
     void attention(Attention &l, const std::vector<float> &x, std::vector<float> &out);
+    Matrix expert(const Moe &l, size_t e, bool down) const;
     void moe(const Moe &l, const std::vector<float> &x, std::vector<float> &out);
     void ple(int32_t token, std::vector<float> &h);
 
@@ -141,6 +148,7 @@ private:
     Ple ple_;
     std::vector<float> invFreq_;
     QuantizedActivations quantized_;
+    std::optional<std::pair<DType, DType>> expertTypes_;
 };
 
 } // namespace pi

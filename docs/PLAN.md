@@ -541,10 +541,98 @@ What is new compared with LFM3 and Qwen3:
   - One text of 331 tokens, so the perplexities are noise (q4 below q8). The decision waits for 9.2, where the
     q2 experts will cost far more than either. q4 fits the plan's SD-card budget; q8 if a node has room.
 
-**9.2 The 2-bit expert format and its kernel.**
-- A q2 format packed four rows interleaved for `sdot`, as for q4/q8.
-- `pim-quality` against the full f32 reference on the Mac picks the format by its KL divergence, measured on
-  the experts alone.
+**9.2 The low-bit expert formats and their kernels.** Formats and quality measured on the Mac, kernel speed on pi2.
+- ✅ **Three formats**, all packed four rows interleaved for `sdot` like q4/q8 (layouts in `src/quant.hpp`,
+  codes and kernels in `src/quant_lowbit.*`, `src/kernels_lowbit.*`). Codes are two's-complement fields, so the
+  kernel moves them to the top of a byte (the field × 64 or × 32), dots them as int8 and shifts the factor out
+  of the integer sum. An odd level 2s+1 is `2·sum(s x) + sum(x)`, and the block's `sum(x)` is already computed.
+
+  | dtype | codes | scales | bits/weight | experts, whole model | per node of 4 |
+  |---|---|---|---|---|---|
+  | `q2` | 2 bit, levels ±1, ±3 × d | f16 d per 32 | 2.5 | 10.1 GB | 2.52 GB |
+  | `q2k` | 2 bit, w = d·sc·u − dmin·m | per 32: 4-bit sc and m; per 256: f16 d, dmin | 2.375 | 9.6 GB | 2.39 GB |
+  | `q3k` | 3 bit, levels ±1, ±3, ±5, ±7 × d·sc | per 32: 4-bit sc; per 256: f16 d | 3.1875 | 12.8 GB | 3.21 GB |
+
+  (q4 is 4.5 bits: 18.1 GB, 4.5 GB per node. 32.2 G expert weights.) `q2k` and `q3k` work on super-blocks of
+  256 weights along a row; the experts' rows (2048 and 512) allow that. The levels ±1, ±3 are the right 2-bit
+  grid: on gaussian blocks of 32 the relative RMS error is 0.328 against 0.370 for the levels {−2, −1, 0, 1}
+  with the same best-fit scale (`tests/test_quant.cpp` prints the formats' errors: q2 0.327, q2k 0.314, q3k
+  0.172, q4 0.081). Scales are searched like q4's best fit: candidate scales refined by least squares, with the
+  scale rounded as stored (q2k's affine fit follows ggml's `make_qkx2_quants`).
+- ✅ **Conversion.** `pim-convert <folder> <out.pim> --experts q2k [--experts-down q3k]` writes the fused expert
+  tensors `[experts, rows, cols]` as that many packed matrices one after the other (quantized tensors may be
+  rank 3 now: `tensorBytes` takes the last two dimensions as the matrix) and leaves everything else at `--dtype`.
+  `Qwen4Reference` reads them and also does `quantizeExperts(gate_up, down)`: each expert is quantized from the
+  checkpoint when first used and kept, so `pim-quality <model>#experts=q2k,q3k` measures the experts' format
+  on the bf16 checkpoint with nothing converted (all other weights stay bf16 → f32, so the KL is the experts
+  alone). Checked on the tiny model: the on-the-fly candidate and a converted file give the same KL.
+- ✅ **Kernels** (`matvec` for q2, q2k, q3k; prefill `matmul` has none, as experts see a handful of tokens). Each
+  is checked in `tests/test_kernels.cpp` against the scalar sum over the dequantized weights (1e-5 relative),
+  and `tests/test_quant.cpp` pins every layout against matrices built by hand from the documented bytes.
+  `make test`: 75 passed.
+- ✅ **Kernel speed, Mac** (`pim-bench --experts q4,q2,q2k,q3k --threads 4`: a token is 8 random experts × 40
+  layers, 1 GB pool, gate_up of the 8 in one parallel step, then the down projections in one; best of 5):
+
+  | format | 1 thread | 2 | 3 | 4 | at 4 threads |
+  |---|---|---|---|---|---|
+  | q4 (4.5 b) | 10.5 ms | 7.0 | 6.9 | 6.9 | 83 GB/s, 147 Gweights/s |
+  | q2 (2.5 b) | 13.1 ms | 6.7 | 4.5 | 3.9 | 81 GB/s, 258 Gweights/s |
+  | q2k (2.375 b) | 19.1 ms | 9.7 | 6.5 | 4.9 | 61 GB/s, 205 Gweights/s |
+  | q3k (3.1875 b) | 29.5 ms | 14.9 | 10.1 | 7.7 | 52 GB/s, 131 Gweights/s |
+
+  This is all 8 experts × 40 layers, the whole model's work; a node's quarter is a quarter of it. The Mac is
+  limited by instructions, not memory (q4 stops scaling at 2 threads, the low-bit formats scale), so these are
+  ceilings for the unpacking, not for a Pi. *Estimate* for a Pi, where `sdot` is ~2 per cycle per core and the
+  4-thread memory ceiling is ~12 GB/s: q2 takes ~30 instructions per 128 weights (15 cycles), q3k ~54 (27
+  cycles), so four cores unpack ~20 and ~17 GB/s, above the memory ceiling: expect all three formats to be
+  bandwidth-bound there, as q4 is. To be measured.
+- ✅ **Kernel speed, Pi** (pi2, 2026-12-09, same command, not throttled). ms per token for the whole model's
+  expert work (a node does about a quarter):
+
+  | format | 1 thread | 2 | 3 | 4 | at 4 threads |
+  |---|---|---|---|---|---|
+  | q4 (4.5 b) | 70.3 | 48.2 | 46.9 | 49.6 | 11.4 GB/s |
+  | q2 (2.5 b) | 62.4 | 33.6 | 26.4 | 28.9 | 10.9 GB/s (11.9 at 3) |
+  | q2k (2.375 b) | 89.2 | 45.6 | 31.4 | 25.7 | 11.6 GB/s |
+  | q3k (3.1875 b) | 112.8 | 56.6 | 39.1 | 33.3 | 12.0 GB/s |
+
+  - All three reach the ~12 GB/s memory ceiling, as estimated, but q2k and q3k need all 4 cores to get there
+    (q2: 3). One core unpacks only 3.4–5 GB/s, so the unpacking does cost: decode has no core to spare for
+    anything else while the experts run.
+  - Speed does not pick the format. At q3k a node's average share is ~8 ms per token, ~14 ms on the busiest of
+    the four (3–4 of the 8 experts instead of 2): well inside the 30–40 ms per-node budget.
+- ✅ **Quality** (`pim-quality`, `tests/data/bench-prompt.txt`, 331 tokens, reference = bf16 checkpoint + bf16
+  table, candidate = the same with the experts quantized; ~11.5 min per candidate on the Mac, one at a time
+  as the quantized experts take 10–13 GB):
+
+  | experts | bits | per node | mean KL | max KL | top-1 | ppl |
+  |---|---|---|---|---|---|---|
+  | bf16 | 16 | | 0 | 0 | 100% | 6.736 |
+  | q3k | 3.19 | 3.21 GB | 0.117 | 2.75 | 89.4% | 7.001 |
+  | gate_up q2k, down q3k | 2.65 | 2.66 GB | 0.210 | 5.04 | 84.3% | 7.340 |
+  | q2k | 2.375 | 2.39 GB | 0.280 | 7.80 | 80.4% | 7.507 |
+  | q2 | 2.5 | 2.52 GB | 0.337 | 2.56 | 77.0% | 7.173 |
+
+  - Two bits is as bad as the plan feared: 0.28–0.34 KL, top-1 77–80%, against Unsloth's IQ2_XS at 0.16 and 85%
+    (which uses an importance matrix, and is not the same text). q3k, at the budget's edge, is 0.117 and 89%.
+  - The offset format wins at fewer bits: q2k (2.375) is better than q2 (2.5) in KL and top-1, though its worst
+    position is much worse (7.8 against 2.6). Perplexity ranks the other way (7.51 against 7.17) on one text of
+    331 tokens: noise, as with the table's q4.
+  - The down projections are worth the extra bit: q3k for them alone (+0.27 bits on average) cuts q2k's KL from
+    0.28 to 0.21.
+  - The experts cost far more than the table (q4 table: 0.030).
+  - One `--chat` run (the same text as the user turn, 339 prompt tokens, then the reference's greedy answer of
+    128 tokens, all 467 positions scored), gate_up q2k + down q3k: **mean KL 0.488, max 11.98, top-1 69.8%**.
+    Worse than the 0.210 on the plain text, as q4 on LFM3's chat was (the answer is the model's own text, where
+    it is sure of itself, so an error in the experts shows). Only this format was run.
+  - The truncated real model (3 layers, 1.5 kB of text) ranks them the same: q2 0.0118, q2k 0.0078, q3k 0.0026,
+    q4 0.0007, q8 0.00002 (KL).
+- Not done, in the order that is likely to pay:
+  - activation-weighted scales (the imatrix idea): needs calibration activations per expert;
+  - q2k with 16-weight sub-blocks (ggml's Q2_K, 2.625 bits): needs sums of the activations per 16;
+  - q3k and q2k mixed by layer or by expert use (rarely routed experts at 2 bits, the rest at 3);
+  - the prefill kernels, and `pim-quality kernels:` on the full model (the
+    int8 activations add to the weights' error; only the tiny model was compared).
 
 **9.3 One-node engine.** `Qwen4Engine`, on a truncated real model that fits one Pi: ~8 layers at q2,
 ~2 GB. Decode and prefill are checked against the truncated reference, as in 8.3.

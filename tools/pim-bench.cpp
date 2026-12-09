@@ -1,4 +1,5 @@
 // pim-bench [--model <model.pim>] [--mb N] [--threads N] [--products]
+// pim-bench --experts q2,q2k,q3k,q4 [--threads N] [--mb N]
 //
 // The machine's limits, measured (docs/PLAN.md step 5.0):
 //   - streaming read bandwidth over a buffer much larger than the caches, 1..N threads, for three kernels:
@@ -10,6 +11,11 @@
 // times the decode kernels over all of them, as one token would: each matrix its own parallel step, and
 // all of them in a single step (what fusing products could gain at most); then the prefill kernels over
 // every matrix but the head (prefill needs the logits of the last token only), for batches of tokens.
+// --experts times the decode kernels on Qwen4-35B-A3B's routed experts, one format after another, without a
+// model file: a pool of random experts (gate_up [1024, 2048], down [2048, 512], --mb MB of them, default 1024) and
+// a token is what one node would read for its experts in 40 layers: 8 random experts per layer, the 8 gate_up
+// products in one parallel step, then the 8 down products in one step. All 8 per layer is the whole
+// model's work, so a node's share (a quarter of the experts) is a quarter of the time (step 9.2 in docs/PLAN.md).
 // --products skips the machine measurements and runs only the model's kernels.
 
 #include "kernels.hpp"
@@ -262,8 +268,75 @@ static void prefillProducts(const ModelFile &model, int threads, size_t count, i
         perToken * 1e3, 1 / perToken, macs / perToken / 1e9);
 }
 
+// Random bytes for a matrix in format `t`: its quantization of random weights, so the scales are sane.
+static std::vector<uint8_t> randomMatrixBytes(DType t, size_t rows, size_t cols, uint32_t seed) {
+    std::vector<float> w(rows * cols);
+    uint32_t state = seed;
+    for (float &v : w) {
+        float sum = 0;
+        for (int i = 0; i < 4; i++) state = state * 1664525u + 1013904223u, sum += float(state >> 8) / float(1 << 24) - 0.5f;
+        v = sum * 0.03f; // roughly normal
+    }
+    std::vector<uint8_t> bytes(quantizedBytes(t, rows, cols));
+    quantizeMatrix(w.data(), rows, cols, t, bytes.data());
+    return bytes;
+}
+
+static void expertKernels(DType t, size_t mb, int maxThreads) {
+    constexpr size_t kDim = 2048, kFf = 512, kLayers = 40, kPerToken = 8;
+    const std::vector<uint8_t> gateUpOne = randomMatrixBytes(t, 2 * kFf, kDim, 1), downOne = randomMatrixBytes(t, kDim, kFf, 2);
+    const size_t expertBytes = gateUpOne.size() + downOne.size();
+    const size_t experts = std::max<size_t>(2 * kPerToken, (mb << 20) / expertBytes);
+    std::vector<uint8_t> gateUp(experts * gateUpOne.size()), down(experts * downOne.size());
+    for (size_t e = 0; e < experts; e++) {
+        std::memcpy(gateUp.data() + e * gateUpOne.size(), gateUpOne.data(), gateUpOne.size());
+        std::memcpy(down.data() + e * downOne.size(), downOne.data(), downOne.size());
+    }
+    std::vector<Matrix> guMatrices, dnMatrices;
+    for (size_t e = 0; e < experts; e++) {
+        guMatrices.push_back({gateUp.data() + e * gateUpOne.size(), t, 2 * kFf, kDim});
+        dnMatrices.push_back({down.data() + e * downOne.size(), t, kDim, kFf});
+    }
+    std::vector<float> x(kDim), a(kFf);
+    for (size_t i = 0; i < kDim; i++) x[i] = float(int(i * 2654435761u % 2001) - 1000) / 1000.0f;
+    for (size_t i = 0; i < kFf; i++) a[i] = float(int(i * 40503u % 2001) - 1000) / 1000.0f;
+    QuantizedActivations qx, qa;
+    quantizeActivations(x, qx);
+    quantizeActivations(a, qa);
+    std::vector<std::vector<float>> guOut(kPerToken, std::vector<float>(2 * kFf)), dnOut(kPerToken, std::vector<float>(kDim));
+
+    const double weightsPerToken = double(kLayers * kPerToken) * double(3 * kDim * kFf);
+    const double bytesPerToken = double(kLayers * kPerToken) * double(expertBytes);
+    std::printf("%s: %.3f bits/weight, %.2f MB per expert, %zu experts in the pool (%.0f MB)\n", dtypeName(t),
+        double(expertBytes) * 8 / double(3 * kDim * kFf), double(expertBytes) / 1e6, experts, double(experts * expertBytes) / 1e6);
+    for (int threads = 1; threads <= maxThreads; threads++) {
+        ThreadPool pool(threads);
+        uint32_t state = 12345;
+        double best = 1e9;
+        for (int token = 0; token < 6; token++) {
+            const auto start = Clock::now();
+            for (size_t layer = 0; layer < kLayers; layer++) {
+                std::vector<size_t> chosen;
+                while (chosen.size() < kPerToken) {
+                    state = state * 1664525u + 1013904223u;
+                    const size_t e = (state >> 8) % experts;
+                    if (std::find(chosen.begin(), chosen.end(), e) == chosen.end()) chosen.push_back(e);
+                }
+                Product gu[kPerToken], dn[kPerToken];
+                for (size_t i = 0; i < kPerToken; i++) gu[i] = {&guMatrices[chosen[i]], guOut[i].data()}, dn[i] = {&dnMatrices[chosen[i]], dnOut[i].data()};
+                matvec(pool, gu, qx);
+                matvec(pool, dn, qa);
+            }
+            if (token > 0) best = std::min(best, seconds(start)); // the first token warms the pages
+        }
+        std::printf("  %d thread%s: %7.1f ms per token (8 experts x 40 layers)  %5.2f GB/s  %5.2f Gweights/s  %5.1f tok/s ceiling\n",
+            threads, threads > 1 ? "s" : " ", best * 1e3, bytesPerToken / best / 1e9, weightsPerToken / best / 1e9, 1 / best);
+    }
+}
+
 int main(int argc, char **argv) {
     std::string modelPath;
+    std::vector<DType> expertTypes;
     size_t mb = 512;
     int maxThreads = int(std::max(1u, std::thread::hardware_concurrency()));
     bool productsOnly = false;
@@ -271,12 +344,25 @@ int main(int argc, char **argv) {
         const std::string arg = argv[i];
         if (arg == "--model" && i + 1 < argc) modelPath = argv[++i];
         else if (arg == "--products") productsOnly = true;
+        else if (arg == "--experts" && i + 1 < argc) {
+            std::string list = argv[++i];
+            for (size_t at = 0; at <= list.size();) {
+                const size_t comma = std::min(list.find(',', at), list.size());
+                expertTypes.push_back(parseDType(list.substr(at, comma - at)));
+                at = comma + 1;
+            }
+        }
         else if (arg == "--mb" && i + 1 < argc) mb = std::stoul(argv[++i]);
         else if (arg == "--threads" && i + 1 < argc) maxThreads = std::stoi(argv[++i]);
         else {
-            std::fprintf(stderr, "usage: pim-bench [--model <model.pim>] [--mb N] [--threads N] [--products]\n");
+            std::fprintf(stderr, "usage: pim-bench [--model <model.pim>] [--mb N] [--threads N] [--products]\n       pim-bench --experts q2,q2k,q3k,q4 [--threads N] [--mb N]\n");
             return 2;
         }
+    }
+    if (!expertTypes.empty()) {
+        if (mb == 512) mb = 1024; // the default of the machine measurements is too small for experts
+        for (DType t : expertTypes) expertKernels(t, mb, maxThreads);
+        return 0;
     }
     if (productsOnly) {
         if (modelPath.empty()) {

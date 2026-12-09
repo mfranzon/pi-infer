@@ -132,6 +132,7 @@ schema keywords it checks), so the answer always parses; with `tools` it is only
 ```sh
 ./build/pim-bench --model models/lfm3-1.7b-bf16.pim     # bandwidth, sdot throughput, thread wake-up; per-token floors
 ./build/pim-bench --model models/lfm3-1.7b-q4.pim --products   # only the decode and prefill kernels over the model
+./build/pim-bench --experts q4,q2,q2k,q3k --threads 4   # Qwen4's expert formats, a token's worth of expert products
 ```
 
 Pi 5 results and what they imply: [docs/PLAN.md](docs/PLAN.md#measured-limits-step-50-pim-bench-on-pi4).

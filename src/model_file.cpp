@@ -141,9 +141,9 @@ void ModelFile::openPim(const std::string &path) {
         t.nbytes = r.get<uint64_t>();
         if (t.offset % kTensorAlignment != 0 || t.offset > dataSize || t.nbytes > dataSize - t.offset)
             throw std::runtime_error("model file: bad offset of " + t.name);
-        if (t.shape.size() != 2 && isQuantized(t.dtype))
+        if (t.shape.size() < 2 && isQuantized(t.dtype))
             throw std::runtime_error("model file: quantized tensor is not a matrix: " + t.name);
-        if ((isQuantized(t.dtype) && !canQuantize(t.shape[0], t.shape[1])) || t.nbytes != tensorBytes(t.dtype, t.shape))
+        if ((isQuantized(t.dtype) && !canQuantize(t.dtype, t.shape[t.shape.size() - 2], t.shape.back())) || t.nbytes != tensorBytes(t.dtype, t.shape))
             throw std::runtime_error("model file: size does not match shape of " + t.name);
         t.data = file_.data() + dataOffset_ + t.offset;
         addTensor(std::move(t));

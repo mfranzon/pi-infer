@@ -16,12 +16,16 @@ enum class DType : uint32_t {
     Q4 = 4,
     // Small integer tensors only (Qwen4's n-gram hash constants), copied as they are.
     I64 = 5,
+    // Low-bit formats for the routed experts (Qwen4): layouts in quant.hpp.
+    Q2 = 6,  // 2 bits, f16 scale per 32:                 2.5 bits/weight
+    Q2K = 7, // 2 bits, 256-super-block, 4+4 bit scale/min: 2.375
+    Q3K = 8, // 3 bits, 256-super-block, 4 bit scale:       3.1875
 };
 
-size_t dtypeSize(DType t); // bytes per element; throws for Q8 and Q4, which have no per-element size
+size_t dtypeSize(DType t); // bytes per element; throws for the quantized types, which have no per-element size
 const char *dtypeName(DType t);
 bool isValidDType(uint32_t raw);
-DType parseDType(std::string_view name); // "f32", "f16", "bf16", "q8", "q4" (not i64)
+DType parseDType(std::string_view name); // "f32", "f16", "bf16", "q8", "q4", "q2", "q2k", "q3k" (not i64)
 
 inline float bf16ToF32(uint16_t h) {
     const uint32_t u = uint32_t(h) << 16;

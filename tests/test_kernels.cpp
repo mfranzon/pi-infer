@@ -67,6 +67,9 @@ static void checkKernel(DType t, size_t rows, size_t cols) {
 
 TEST(kernels_q4) { checkKernel(DType::Q4, 12, 256); }
 TEST(kernels_q8) { checkKernel(DType::Q8, 12, 256); }
+TEST(kernels_q2) { checkKernel(DType::Q2, 12, 256); checkKernel(DType::Q2, 8, 96); }
+TEST(kernels_q2k) { checkKernel(DType::Q2K, 12, 512); }
+TEST(kernels_q3k) { checkKernel(DType::Q3K, 12, 512); }
 
 TEST(kernels_fused_products) {
     const size_t cols = 64;

@@ -1,5 +1,6 @@
 #include "dtype.hpp"
 #include "model_file.hpp"
+#include "quant.hpp"
 #include "strings.hpp"
 #include "test.hpp"
 
@@ -85,4 +86,30 @@ TEST(model_file_requires_config) {
     const std::string path = tempPath("noconfig.pim");
     CHECK_THROWS(writeModelFile(path, {{"tokenizer.json", "{}"}}, {}));
     CHECK(!std::filesystem::exists(path) && !std::filesystem::exists(path + ".tmp"));
+}
+
+// A fused expert tensor [experts, rows, cols] in a low-bit format: its matrices one after the other.
+TEST(model_file_stacked_quantized) {
+    const std::string path = tempPath("experts.pim");
+    const size_t experts = 3, rows = 8, cols = 256;
+    std::vector<float> w(experts * rows * cols);
+    for (size_t i = 0; i < w.size(); i++) w[i] = float(int(i * 2654435761u % 2001) - 1000) / 1000.0f;
+    writeModelFile(path, {{"config.json", "{}"}},
+        {TensorPlan{"experts", DType::Q2K, {experts, rows, cols}, [&](uint8_t *dst) {
+            for (size_t e = 0; e < experts; e++)
+                quantizeMatrix(w.data() + e * rows * cols, rows, cols, DType::Q2K, dst + e * quantizedBytes(DType::Q2K, rows, cols));
+        }}});
+    const ModelFile m(path);
+    const TensorInfo &t = m.tensor("experts");
+    CHECK(t.nbytes == experts * quantizedBytes(DType::Q2K, rows, cols));
+    // expert 2's row 5 straight from the file equals that matrix quantized on its own
+    std::vector<uint8_t> alone(quantizedBytes(DType::Q2K, rows, cols));
+    quantizeMatrix(w.data() + 2 * rows * cols, rows, cols, DType::Q2K, alone.data());
+    std::vector<float> a(cols), b(cols);
+    dequantizeRow(m.data(t) + 2 * alone.size(), DType::Q2K, cols, 5, a.data());
+    dequantizeRow(alone.data(), DType::Q2K, cols, 5, b.data());
+    CHECK(a == b);
+    std::filesystem::remove(path);
+    CHECK_THROWS(writeModelFile(path, {{"config.json", "{}"}},
+        {TensorPlan{"bad", DType::Q2K, {2, 8, 96}, [](uint8_t *) {}}})); // cols not a multiple of 256
 }
