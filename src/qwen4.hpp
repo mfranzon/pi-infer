@@ -1,5 +1,6 @@
 #pragma once
 
+#include "expert_plan.hpp"
 #include "json.hpp"
 #include "kernels.hpp"
 #include "model.hpp"
@@ -93,6 +94,10 @@ public:
     // of Qwen4-35B-A3B end up at 9.6 GB as q2k). The rest of the model is untouched, so the difference to
     // the unquantized run is the experts' format alone.
     void quantizeExperts(DType gateUp, DType down);
+    // ... with a dtype per expert (src/expert_plan.hpp); a non-quantized dtype keeps the checkpoint's weights.
+    void quantizeExperts(ExpertPlan plan);
+    // Called for every layer of every forward(): the experts the router chose (best first) and their weights.
+    std::function<void(int layer, std::span<const int> experts, std::span<const float> weights)> onRoute;
 
 private:
     struct Mixer {
@@ -148,7 +153,8 @@ private:
     Ple ple_;
     std::vector<float> invFreq_;
     QuantizedActivations quantized_;
-    std::optional<std::pair<DType, DType>> expertTypes_;
+    std::optional<ExpertPlan> expertPlan_;
+    int routingLayer_ = 0;
 };
 
 } // namespace pi

@@ -15,6 +15,13 @@
 // it greedily for N tokens (default 128) and the candidates are fed the same answer, so the comparison
 // covers text the model itself produces.
 //
+// <model>#experts=@<plan file> gives every expert its own dtypes (src/expert_plan.hpp).
+//
+// --ref-cache <dir> keeps the reference's logits for each --text (dir/<file name>.ref, 1 MB a token for
+// Qwen4): the first run writes them, later runs over the same text read them and do not run the reference at
+// all, which halves a full-model candidate's time. Delete the files when the reference model, its table or the
+// text change.
+//
 // A Qwen4 model written <model>#experts=<dtype>[,<down dtype>] computes its routed experts at that low-bit
 // format (q2, q2k, q3k, q4, q8), quantized from the checkpoint's weights as they are first used, so a
 // bf16 checkpoint measures the experts' format alone; the second dtype is for the down projections (default:
@@ -67,13 +74,40 @@ struct Model {
     bool batched = false;
     std::vector<float> pending; // batched: logits of positions [next, next + pending / vocab)
     size_t next = 0;
+    std::FILE *cache = nullptr; // --ref-cache: the reference's logits of the text, read back (replay) or being written
+    bool replay = false;
+    size_t cachedVocab = 0;
 
     void reset() {
-        reference ? reference->reset() : engine->reset();
+        if (reference) reference->reset();
+        else if (engine) engine->reset();
         pending.clear(), next = 0;
+    }
+    void openCache(const std::string &path) {
+        if (cache) std::fclose(cache);
+        cache = nullptr;
+        if (path.empty()) return;
+        replay = std::filesystem::exists(path);
+        cache = std::fopen(path.c_str(), replay ? "rb" : "wb");
+        if (!cache) throw std::runtime_error("cannot open " + path);
+        uint32_t vocab = uint32_t(reference ? reference->vocabSize() : 0);
+        if (replay) {
+            if (std::fread(&vocab, 4, 1, cache) != 1) throw std::runtime_error(path + ": empty");
+        } else std::fwrite(&vocab, 4, 1, cache);
+        cachedVocab = vocab;
     }
     // The logits after tokens[i]; called for i = 0, 1, 2... with tokens[0..i] known.
     std::vector<float> forward(const std::vector<int32_t> &tokens, size_t i) {
+        if (replay && cache) {
+            std::vector<float> logits(cachedVocab);
+            if (std::fread(logits.data(), 4, logits.size(), cache) != logits.size()) throw std::runtime_error("reference cache too short");
+            return logits;
+        }
+        if (reference && cache) {
+            std::vector<float> logits = reference->forward(tokens[i]);
+            std::fwrite(logits.data(), 4, logits.size(), cache);
+            return logits;
+        }
         if (reference) return reference->forward(tokens[i]);
         if (!batched) {
             const std::span<const float> logits = engine->decode(tokens[i]);
@@ -101,9 +135,11 @@ void printRow(const std::string &name, const Stats &s, bool withPpl) {
 
 // Feeds `tokens` (then, if generate > 0, the reference's greedy answer) to every model; returns stats per
 // model (index 0: the reference against itself, for its perplexity).
-std::vector<Stats> run(std::vector<Model> &models, std::vector<int32_t> tokens, size_t generate, bool scoreText) {
+std::vector<Stats> run(std::vector<Model> &models, std::vector<int32_t> tokens, size_t generate, bool scoreText,
+    const std::string &cachePath = "") {
     std::vector<Stats> stats(models.size());
     for (Model &m : models) m.reset();
+    models[0].openCache(cachePath);
     const size_t promptLength = tokens.size();
     for (size_t i = 0; i < tokens.size(); i++) {
         std::vector<std::vector<double>> logp;
@@ -136,10 +172,12 @@ std::vector<Stats> run(std::vector<Model> &models, std::vector<int32_t> tokens, 
 int main(int argc, char **argv) {
     std::vector<std::string> paths, texts, chats;
     size_t generate = 128;
+    std::string refCache;
     for (int i = 1; i < argc; i++) {
         const std::string arg = argv[i];
         if (arg == "--text" && i + 1 < argc) texts.push_back(argv[++i]);
         else if (arg == "--chat" && i + 1 < argc) chats.push_back(argv[++i]);
+        else if (arg == "--ref-cache" && i + 1 < argc) refCache = argv[++i];
         else if (arg == "--generate" && i + 1 < argc) generate = std::stoul(argv[++i]);
         else paths.push_back(arg);
     }
@@ -157,12 +195,17 @@ int main(int argc, char **argv) {
             const size_t hash = p.find('#');
             std::vector<std::string> ngramFiles;
             std::optional<std::pair<DType, DType>> experts;
+            std::string expertPlan;
             for (size_t at = hash; at != std::string::npos;) {
                 const size_t next = p.find('#', at + 1);
                 const std::string fragment = p.substr(at + 1, next == std::string::npos ? next : next - at - 1);
                 at = next;
                 if (fragment.rfind("experts=", 0) == 0) {
                     const std::string spec = fragment.substr(8);
+                    if (!spec.empty() && spec[0] == '@') {
+                        expertPlan = spec.substr(1);
+                        continue;
+                    }
                     const size_t comma = spec.find(',');
                     const DType gateUp = parseDType(spec.substr(0, comma));
                     experts = {gateUp, comma == std::string::npos ? gateUp : parseDType(spec.substr(comma + 1))};
@@ -176,7 +219,13 @@ int main(int argc, char **argv) {
             }
             Model m;
             m.path = p, m.file = std::make_unique<ModelFile>(p.substr(prefix, hash - prefix)), m.batched = batched;
-            if (engine || batched) {
+            // with --ref-cache, a reference whose logits are all cached is not run (nor loaded)
+            const bool cached = !refCache.empty() && paths.size() > 1 && p == paths[0] && chats.empty() &&
+                std::all_of(texts.begin(), texts.end(), [&](const std::string &t) {
+                    return std::filesystem::exists(refCache + "/" + std::filesystem::path(t).filename().string() + ".ref");
+                });
+            if (cached) {
+            } else if (engine || batched) {
                 Engine::Options options;
                 options.maxContext = 4096;
                 m.engine = createEngine(*m.file, options);
@@ -184,12 +233,19 @@ int main(int argc, char **argv) {
                 m.reference = createReference(*m.file);
                 m.reference->useKernels = kernels;
             }
-            if (experts) {
+            if (cached) {
+                // the reference is replayed from its cache: nothing to configure
+            } else if (!expertPlan.empty()) {
+                auto *qwen4 = dynamic_cast<Qwen4Reference *>(m.reference.get());
+                if (!qwen4) throw std::runtime_error(p + ": #experts= is for the Qwen4 reference");
+                qwen4->quantizeExperts(ExpertPlan::load(expertPlan, qwen4->config().numLayers, qwen4->config().numExperts));
+            }
+            if (!cached && experts) {
                 auto *qwen4 = dynamic_cast<Qwen4Reference *>(m.reference.get());
                 if (!qwen4) throw std::runtime_error(p + ": #experts= is for the Qwen4 reference");
                 qwen4->quantizeExperts(experts->first, experts->second);
             }
-            if (!ngramFiles.empty()) {
+            if (!cached && !ngramFiles.empty()) {
                 auto *qwen4 = dynamic_cast<Qwen4Reference *>(m.reference.get());
                 if (!qwen4) throw std::runtime_error(p + ": #ngram= is for the Qwen4 reference");
                 qwen4->useNGramFiles(ngramFiles);
@@ -197,6 +253,7 @@ int main(int argc, char **argv) {
             models.push_back(std::move(m));
         }
         const Tokenizer tok = Tokenizer::fromJsonText(models[0].file->file("tokenizer.json"));
+        if (!refCache.empty()) std::filesystem::create_directories(refCache);
         // LFM3 starts every sequence with <|startoftext|>; Qwen3's chat template adds no start token.
         const std::string start = tok.addedTokenId("<|startoftext|>") >= 0 ? "<|startoftext|>" : "";
 
@@ -208,7 +265,8 @@ int main(int argc, char **argv) {
         };
         for (const std::string &path : texts) {
             const std::vector<int32_t> ids = tok.encode(start + readTextFile(path));
-            report("text " + path + " (" + std::to_string(ids.size()) + " tokens)", run(models, ids, 0, true), true);
+            const std::string cacheFile = refCache.empty() ? "" : refCache + "/" + std::filesystem::path(path).filename().string() + ".ref";
+            report("text " + path + " (" + std::to_string(ids.size()) + " tokens)", run(models, ids, 0, true, cacheFile), true);
         }
         for (const std::string &path : chats) {
             const std::vector<int32_t> ids = tok.encode(start + "<|im_start|>user\n" + readTextFile(path) +

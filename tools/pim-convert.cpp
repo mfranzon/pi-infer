@@ -107,6 +107,7 @@ int main(int argc, char **argv) {
     std::string folder, outPath;
     DType matrixType = DType::BF16;
     std::optional<DType> headType, expertsType, expertsDownType;
+    std::string expertsPlan;
     Q4Scale q4Scale = Q4Scale::BestFit;
     bool ngram = false;
     int nodes = 4, node = -1;
@@ -116,6 +117,7 @@ int main(int argc, char **argv) {
             if (arg == "--dtype" && i + 1 < argc) matrixType = parseDType(argv[++i]);
             else if (arg == "--head" && i + 1 < argc) headType = parseDType(argv[++i]);
             else if (arg == "--experts" && i + 1 < argc) expertsType = parseDType(argv[++i]);
+            else if (arg == "--experts-plan" && i + 1 < argc) expertsPlan = argv[++i];
             else if (arg == "--experts-down" && i + 1 < argc) expertsDownType = parseDType(argv[++i]);
             else if (arg == "--q4-scale" && i + 1 < argc) {
                 const std::string v = argv[++i];
@@ -131,7 +133,7 @@ int main(int argc, char **argv) {
         }
         if (folder.empty() || outPath.empty()) {
             std::fprintf(stderr, "usage: pim-convert <hf-model-folder> <out.pim> [--dtype bf16|f16|f32|q8|q4] [--head <dtype>]\n"
-                                 "                   [--q4-scale maxabs|bestfit] [--experts <dtype>] [--experts-down <dtype>]\n"
+                                 "                   [--q4-scale maxabs|bestfit] [--experts <dtype>] [--experts-down <dtype>] [--experts-plan <file>]\n"
                                  "       pim-convert <hf-model-folder> <out-prefix> --ngram [--dtype f32|bf16|q8|q4] [--nodes N] [--node K]\n");
             return 2;
         }
@@ -167,7 +169,38 @@ int main(int argc, char **argv) {
         const Types types{matrixType, headType.value_or(matrixType), expertsType, expertsDownType};
         std::vector<TensorPlan> plans;
         uint64_t totalBytes = 0;
+        std::optional<ExpertPlan> plan;
+        if (!expertsPlan.empty()) {
+            const json::Value *text = config.find("text_config");
+            const json::Value &c = text ? *text : config;
+            plan = ExpertPlan::load(expertsPlan, configInt(c, "num_hidden_layers", "qwen4"), configInt(c, "num_experts", "qwen4"));
+        }
         for (const SourceTensor *t : order) {
+            const bool gateUpTensor = endsWith(t->name, ".experts.gate_up_proj"), downTensor = endsWith(t->name, ".experts.down_proj");
+            if (plan && (gateUpTensor || downTensor) && t->shape.size() == 3) {
+                const size_t at = t->name.find(".layers.") + 8;
+                const int layer = std::stoi(t->name.substr(at));
+                const size_t rows = t->shape[1], cols = t->shape[2], suffix = t->name.rfind(".experts.");
+                for (size_t e = 0; e < t->shape[0]; e++) {
+                    const auto types = plan->at(layer, int(e));
+                    const DType dtype = downTensor ? types.second : types.first;
+                    if (isQuantized(dtype) && !canQuantize(dtype, rows, cols)) throw std::runtime_error("cannot quantize " + t->name);
+                    const std::string name = t->name.substr(0, suffix) + ".experts." + std::to_string(e) + "." +
+                        (downTensor ? "down_proj" : "gate_up_proj");
+                    plans.push_back(TensorPlan{name, dtype, {rows, cols}, [t, e, rows, cols, dtype, q4Scale](uint8_t *dst) {
+                        const size_t n = rows * cols, srcBytes = n * dtypeSize(t->dtype);
+                        if (!isQuantized(dtype)) {
+                            convertDType(t->data + e * srcBytes, t->dtype, dst, dtype, n);
+                            return;
+                        }
+                        std::vector<float> f32(n);
+                        convertDType(t->data + e * srcBytes, t->dtype, f32.data(), DType::F32, n);
+                        quantizeMatrix(f32.data(), rows, cols, dtype, dst, q4Scale);
+                    }});
+                    totalBytes += tensorBytes(dtype, {rows, cols});
+                }
+                continue;
+            }
             const DType dtype = targetDType(*t, types);
             plans.push_back(TensorPlan{t->name, dtype, t->shape, [t, dtype, q4Scale](uint8_t *dst) {
                 fillTensor(*t, dtype, q4Scale, dst);

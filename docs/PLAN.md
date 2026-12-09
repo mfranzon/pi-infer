@@ -634,6 +634,94 @@ What is new compared with LFM3 and Qwen3:
   - the prefill kernels, and `pim-quality kernels:` on the full model (the
     int8 activations add to the weights' error; only the tiny model was compared).
 
+**9.2b Which experts are used, where they live, and a q3k/q2k mix that fits.** Budget: 3.0 GB of experts per node
+(12 GB in all; q3k everywhere is 12.8 GB). Measured on the Mac with the full model.
+- ✅ **Router log.** `Qwen4Reference::onRoute` reports the 8 experts and their weights of every layer of every
+  forward. `pim-route <model> out.route --ngram <prefix> --max-tokens 350 <text>...` runs the reference over
+  texts (each its own sequence) and writes them (`tools/pim-route.cpp`); `tools/route-analysis.py` reads the log.
+  Corpus (`tools/route-corpus.py`, slices of this repository's docs, sources and fixtures): 10 train texts, 3
+  held-out ones (prose, code, a chat-fixture mix), 13 × ≤350 tokens: **3438 train tokens, 989 held out** (the log
+  cuts each text at 350 tokens; the quality runs below read the whole held-out texts, 1129 tokens). Time: ~1.1
+  tokens/s while the Mac was also busy, ~2 tokens/s alone, so one pass over 4400 tokens took 66 min; it scales
+  linearly with tokens (about 0.5 s per token, the experts paged from SSD). More text is the way to firm up the
+  placement below, which gained less on held-out text than on the text it was fitted to.
+- ✅ **Usage is skewed, but not by much.** Share of a layer's routings on its N most-used experts (mean over the
+  40 layers, with [min..max] of the layers; experts ranked on train, scored on held-out):
+
+  | N of 256 | train | held out | uniform |
+  |---|---|---|---|
+  | 8 | 18.8% [10.0..29.0] | 18.2% | 3.1% |
+  | 32 | 47.0% [28.5..60.5] | 44.7% | 12.5% |
+  | 64 | 66.7% [47.8..78.8] | 64.7% | 25.0% |
+  | 128 | 87.9% [75.2..94.8] | 86.5% | 50.0% |
+  | 192 | 97.7% | 96.8% | 75.0% |
+
+  Entropy is 0.89 of uniform (0.83–0.96 by layer); 276 of 10240 experts were never routed on 3438 tokens. The
+  most concentrated layers are 19, 24, 6, 31, 32 (top 32 hold 56–61%). The ranking carries over to unseen text
+  (held-out columns): a hot expert stays hot. No expert can be dropped, but the rare quarter matters little.
+- ✅ **Load balance over 4 nodes.** Per layer a token's 8 experts fall on 4 nodes; the layer waits for the busiest
+  node (ideal 2). Mean of that maximum over (token, layer), p90 over the same, and the per-token sum over the 40
+  layers (ideal 80 experts):
+
+  | placement (64 experts of a layer per node) | train max/layer mean, p90 | **held out** mean, p90 | held out per-token sum, mean / p90 |
+  |---|---|---|---|
+  | contiguous (0–63, 64–127, ..) | 3.53, 5 | **3.55, 5** | 141.9 / 148 (1.77×) |
+  | interleaved (e mod 4) | 3.50, 4 | 3.48, 4 | 139.4 / 145 |
+  | usage snake (balances each node's use) | 3.47, 4 | 3.47, 4 | 138.9 / 145 |
+  | **snake + swap search on co-use** | 2.99, 4 | **3.16, 4** | **126.5 / 133 (1.58×)** |
+  | random equal split (mean of 5) | 3.50 | 3.51 | |
+
+  - Contiguous placement is as good as random: the router has no locality in expert numbers. Decode waits for
+    3.5 experts per layer, not 2 (1.77× the ideal).
+  - Balancing by usage alone gains nothing (use is not the problem, co-use is: which experts one token picks
+    together). A swap search per layer (8000 random swaps of experts between nodes, kept when the mean of the
+    busiest node's load over the train tokens does not rise) cuts the busiest node from 3.55 to **3.16** on held-out
+    text (−11%; per-token sum 141.9 → 126.5, p90 148 → 133). It reaches 2.99 on the text it was fitted to, so
+    a third of its gain on train is overfitting; the held-out gain is real. Placements are per layer and cost
+    nothing: each node holds 64 experts of every layer, as now, only different ones (`plans/placement.json`:
+    `node_of[layer][expert]`).
+  - Not tried: replicating hot experts on 2 nodes (costs RAM), or unequal expert counts per node and layer.
+- ✅ **A per-expert dtype plan.** `src/expert_plan.hpp`: a text file, `default <gate_up> <down>` then
+  `<layer> <expert> <gate_up> <down>` for each that differs. `pim-convert --experts-plan <plan>` writes each expert as
+  its own two tensors in its dtypes (`...mlp.experts.E.gate_up_proj` / `.down_proj`; `Qwen4Reference` reads either
+  form), `pim-quality <model>#experts=@<plan>` quantizes from the checkpoint the same way. On the tiny model a plan
+  of q2/q4/q8/bf16 experts gives the same KL through a converted file and on the fly.
+  `route-analysis.py --plan-out` builds plans: per node, under the chosen placement, the experts are ranked by the
+  share of their layer's routing weight (train text) and the most-used get q3k until the node's bytes reach 3.0 GB;
+  the others stay q2k. An expert is 0.934 MB at q2k and 1.253 MB at q3k, a node's 2560 experts 2.39–3.21 GB.
+  - **Mix A** (`plans/mix-both-searched.plan`): both matrices of an expert at q3k or q2k: **7624 of 10240 experts
+    (74.5%) at q3k**, 3.000 GB on each of the 4 nodes, 2.98 bits/weight. The q3k experts take 97.5% of the
+    held-out text's routing weight.
+  - **Mix B** (`plans/mix-down-searched.plan`): down q3k for every expert, gate_up q3k for the 6320 most-used (61.7%),
+    q2k for the rest: 3.000 GB per node.
+  - Both under the contiguous placement too (`*-contiguous.plan`: the same counts, 3.000 GB per node, 97.5% /
+    94.1% of the held-out routing weight on q3k).
+- ✅ **Quality on held-out text** (the three held-out texts, 1129 tokens, against the bf16 checkpoint, experts
+  alone; `--ref-cache` stores the reference's logits, so each candidate takes ~20 min). Mean KL / top-1 / ppl
+  (reference ppl 10.546, 2.456, 455.96):
+
+  | experts | per node | prose (436 tok) | code (404) | chat mix (289) | all 1129 tokens |
+  |---|---|---|---|---|---|
+  | q3k everywhere | 3.21 GB | 0.136 / 82.6% / 11.14 | 0.080 / 94.3% / 2.52 | 1.107 / 70.9% / 222.8 | 0.364 / 83.8% |
+  | **mix A** (q3k 74.5%) | 3.00 GB | 0.136 / 82.8% / 11.05 | 0.092 / 93.6% / 2.50 | 1.138 / 68.5% / 224.5 | **0.377 / 83.0%** |
+  | mix B (down q3k) | 3.00 GB | 0.141 / 82.6% / 11.12 | 0.089 / 93.8% / 2.52 | 1.144 / 69.6% / 194.2 | 0.379 / 83.3% |
+  | gate_up q2k, down q3k | 2.66 GB | 0.227 / 75.9% / 11.49 | 0.154 / 88.6% / 2.63 | 1.941 / 60.9% / 92.0 | 0.640 / 76.6% |
+  | q2k everywhere | 2.39 GB | 0.274 / 75.2% / 11.40 | 0.190 / 89.4% / 2.67 | 2.791 / 55.4% / 65.8 | 0.888 / 75.2% |
+
+  - **Mix A keeps nearly all of q3k's quality in 3.0 GB**: 0.377 against 0.364 (+3.6%), top-1 83.0 against 83.8%, and is
+    far from q2k's 0.888. The 26% of experts at q2k are the rarely used ones.
+    Mix B (down at q3k for all) is as good (0.379) and is not better; the split does not matter at this budget.
+  - The chat mix is odd text (tiny fixture chats, ppl 456) and dominates the all-token mean; per text the ranking is
+    the same on prose and code (code: mix A 0.092 against q3k 0.080). Differences of 0.005–0.01 on 300–400 tokens are
+    within noise; the gaps to the 2-bit rows are not.
+  - These KLs are higher than the 0.117 / 0.28 measured on `bench-prompt.txt` (q3k / q2k): the texts differ.
+    Compare rows within a text.
+  - The q2k floor on this text is 0.888 and q3k's 0.364: the mix recovers (0.888 − 0.377) / (0.888 − 0.364) = 97% of
+    the gap, with the importance taken from other texts.
+- Not done: a mix searched for the best 3.0 GB (importance from quality, not usage: a layer's sensitivity differs; the
+  first and last layers were not tried at q3k preferentially), more routing text for the placement, activation-weighted
+  scales, replication of hot experts, the same on the Pis.
+
 **9.3 One-node engine.** `Qwen4Engine`, on a truncated real model that fits one Pi: ~8 layers at q2,
 ~2 GB. Decode and prefill are checked against the truncated reference, as in 8.3.
 

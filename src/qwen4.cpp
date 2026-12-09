@@ -1,5 +1,6 @@
 #include "qwen4.hpp"
 #include "dtype.hpp"
+#include "expert_plan.hpp"
 #include "quant.hpp"
 #include "reference_ops.hpp"
 
@@ -275,9 +276,16 @@ Qwen4Reference::Qwen4Reference(const ModelFile &model, int maxPositions)
         l.moe.sharedUp = loadMatrix(model, m + "shared_expert.up_proj.weight", c.sharedIntermediate, d);
         l.moe.sharedDown = loadMatrix(model, m + "shared_expert.down_proj.weight", d, c.sharedIntermediate);
         l.moe.sharedExpertGate = loadMatrix(model, m + "shared_expert_gate.weight", 1, d);
+        const bool fused = model.find(m + "experts.gate_up_proj") != nullptr;
         for (size_t e = 0; e < E; e++) {
-            l.moe.gateUp.push_back(expertMatrix(model, m + "experts.gate_up_proj", e, E, 2 * ff, d));
-            l.moe.down.push_back(expertMatrix(model, m + "experts.down_proj", e, E, d, ff));
+            if (fused) {
+                l.moe.gateUp.push_back(expertMatrix(model, m + "experts.gate_up_proj", e, E, 2 * ff, d));
+                l.moe.down.push_back(expertMatrix(model, m + "experts.down_proj", e, E, d, ff));
+            } else { // pim-convert --experts-plan: a tensor per expert, each in its own dtype
+                const std::string n = m + "experts." + std::to_string(e) + ".";
+                l.moe.gateUp.push_back(loadMatrix(model, n + "gate_up_proj", 2 * ff, d));
+                l.moe.down.push_back(loadMatrix(model, n + "down_proj", d, ff));
+            }
         }
         layers_.push_back(std::move(l));
     }
@@ -427,10 +435,14 @@ void Qwen4Reference::attention(Attention &l, const std::vector<float> &x, std::v
 }
 
 void Qwen4Reference::quantizeExperts(DType gateUp, DType down) {
-    for (DType t : {gateUp, down}) require(isQuantized(t), "quantizeExperts: not a quantized dtype");
+    quantizeExperts(ExpertPlan::uniform(config_.numLayers, config_.numExperts, gateUp, down));
+}
+
+void Qwen4Reference::quantizeExperts(ExpertPlan plan) {
+    require(plan.layers == config_.numLayers && plan.experts == config_.numExperts, "the expert plan does not fit this model");
     for (const Layer &l : layers_)
         require(!isQuantized(l.moe.gateUp[0].dtype) && !isQuantized(l.moe.down[0].dtype), "the experts are quantized already");
-    expertTypes_ = {gateUp, down};
+    expertPlan_ = std::move(plan);
     for (Layer &l : layers_) {
         l.moe.qGateUp.assign(l.moe.gateUp.size(), {});
         l.moe.qDown.assign(l.moe.down.size(), {});
@@ -440,9 +452,11 @@ void Qwen4Reference::quantizeExperts(DType gateUp, DType down) {
 // Expert e's matrix as the model computes it: the checkpoint's, or its quantization (made on first use).
 Matrix Qwen4Reference::expert(const Moe &l, size_t e, bool down) const {
     const Matrix &src = down ? l.down[e] : l.gateUp[e];
-    if (!expertTypes_) return src;
+    if (!expertPlan_) return src;
+    const auto types = expertPlan_->at(routingLayer_, int(e));
+    const DType t = down ? types.second : types.first;
+    if (!isQuantized(t)) return src;
     std::vector<uint8_t> &packed = down ? l.qDown[e] : l.qGateUp[e];
-    const DType t = down ? expertTypes_->second : expertTypes_->first;
     if (packed.empty()) {
         std::vector<float> f32(src.rows * src.cols);
         convertDType(src.data, src.dtype, f32.data(), DType::F32, f32.size());
@@ -469,6 +483,11 @@ void Qwen4Reference::moe(const Moe &l, const std::vector<float> &x, std::vector<
         [&](int a, int b) { return probs[a] > probs[b] || (probs[a] == probs[b] && a < b); });
     double chosen = 0;
     for (int i = 0; i < c.expertsPerToken; i++) chosen += probs[order[i]];
+    if (onRoute) {
+        std::vector<float> weights(c.expertsPerToken);
+        for (int i = 0; i < c.expertsPerToken; i++) weights[i] = float(c.normTopK ? probs[order[i]] / chosen : probs[order[i]]);
+        onRoute(routingLayer_, std::span<const int>(order.data(), size_t(c.expertsPerToken)), weights);
+    }
 
     std::vector<double> sum(d, 0.0);
     std::vector<float> gu(2 * ff), act(ff), y(d);
@@ -562,6 +581,7 @@ std::vector<float> Qwen4Reference::forward(int32_t token, bool computeLogits) {
             for (size_t j = 0; j < d; j++) h[s * d + j] += out[j] * inject[s];
 
         mix(l.mlpMix, h, x, inject);
+        routingLayer_ = i;
         moe(l.moe, x, out);
         for (size_t s = 0; s < hc; s++)
             for (size_t j = 0; j < d; j++) h[s * d + j] += out[j] * inject[s];

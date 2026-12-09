@@ -1,0 +1,33 @@
+40 layers, 256 experts, top-8; train 3438 tokens in 10 texts, held out 989 tokens in 3 texts
+
+usage: share of a layer's routings on its N most-used experts (mean over layers [min..max]); held-out text, with the experts ranked on the train text
+  top   8 of 256:  18.8% [10.0..29.0]   held out  18.2%   (uniform: 3.1%)
+  top  16 of 256:  30.6% [17.1..41.5]   held out  28.6%   (uniform: 6.2%)
+  top  32 of 256:  47.0% [28.5..60.5]   held out  44.7%   (uniform: 12.5%)
+  top  64 of 256:  66.7% [47.8..78.8]   held out  64.7%   (uniform: 25.0%)
+  top 128 of 256:  87.9% [75.2..94.8]   held out  86.5%   (uniform: 50.0%)
+  top 192 of 256:  97.7% [93.9..99.4]   held out  96.8%   (uniform: 75.0%)
+  entropy / uniform entropy: mean 0.891 [0.827..0.957]; experts never routed in train: 276 of 10240; routings per expert and layer: mean 107, max 1834
+  most concentrated layers (top-32 share): 19:61%, 24:59%, 6:57%, 31:56%, 32:56%
+
+load balance over 4 nodes (experts of a token's top-8 on the busiest node; ideal 2 per layer)
+ train:
+  contiguous (0-63, 64-127, ..)      max/layer mean 3.532 p90 5 p99 6 | per token sum over 40 layers: mean 141.3 p90 147.0 (1.77x the ideal 80)
+  interleaved (e mod nodes)          max/layer mean 3.504 p90 4 p99 6 | per token sum over 40 layers: mean 140.2 p90 147.0 (1.75x the ideal 80)
+  usage snake (balanced by use)      max/layer mean 3.469 p90 4 p99 6 | per token sum over 40 layers: mean 138.7 p90 145.0 (1.73x the ideal 80)
+  snake + swap search on co-use      max/layer mean 2.985 p90 4 p99 4 | per token sum over 40 layers: mean 119.4 p90 125.0 (1.49x the ideal 80)
+  random equal split (mean of 5)     max/layer mean 3.503
+ HELD OUT:
+  contiguous (0-63, 64-127, ..)      max/layer mean 3.547 p90 5 p99 6 | per token sum over 40 layers: mean 141.9 p90 148.0 (1.77x the ideal 80)
+  interleaved (e mod nodes)          max/layer mean 3.484 p90 4 p99 6 | per token sum over 40 layers: mean 139.4 p90 145.0 (1.74x the ideal 80)
+  usage snake (balanced by use)      max/layer mean 3.473 p90 4 p99 6 | per token sum over 40 layers: mean 138.9 p90 145.0 (1.74x the ideal 80)
+  snake + swap search on co-use      max/layer mean 3.162 p90 4 p99 5 | per token sum over 40 layers: mean 126.5 p90 133.0 (1.58x the ideal 80)
+  random equal split (mean of 5)     max/layer mean 3.508
+
+plan /private/tmp/claude-501/s/396692491205/scratchpad/mix-both-contiguous.plan: 7624 of 10240 experts at q3k (74.5%); bytes per node 3.000, 3.000, 3.000, 3.000 GB; share of routing weight on q3k experts: train 98.3%, held out 97.5%
+
+plan /private/tmp/claude-501/s/396692491205/scratchpad/mix-down-contiguous.plan: 6320 of 10240 experts at q3k (61.7%); bytes per node 3.000, 3.000, 3.000, 3.000 GB; share of routing weight on q3k experts: train 95.2%, held out 94.1%
+
+plan /private/tmp/claude-501/s/396692491205/scratchpad/mix-both-searched.plan: 7624 of 10240 experts at q3k (74.5%); bytes per node 3.000, 3.000, 3.000, 3.000 GB; share of routing weight on q3k experts: train 98.3%, held out 97.5%
+
+plan /private/tmp/claude-501/s/396692491205/scratchpad/mix-down-searched.plan: 6320 of 10240 experts at q3k (61.7%); bytes per node 3.000, 3.000, 3.000, 3.000 GB; share of routing weight on q3k experts: train 95.2%, held out 94.1%
