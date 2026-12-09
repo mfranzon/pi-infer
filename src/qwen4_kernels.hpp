@@ -31,4 +31,10 @@ void matvecF32(const Matrix &w, const float *x, float *y);
 float sigmoid(float x);
 float silu(float x);
 
+// The same functions over arrays, in NEON with a polynomial exp (relative error ~2e-7, as std::exp's float form
+// to within the model's noise): the scalar exp of the 8192 values a stream mixer maps was 1 ms of a 50 ms token.
+void sigmoidInPlace(float *x, size_t n);
+void siluInPlace(float *x, size_t n);
+void siluMul(const float *a, const float *b, float *out, size_t n); // out = silu(a) * b
+
 } // namespace pi::qwen4

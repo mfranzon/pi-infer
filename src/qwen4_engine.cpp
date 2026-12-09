@@ -2,9 +2,11 @@
 #include "engine_ops.hpp"
 #include "qwen4_kernels.hpp"
 #include "quant.hpp"
+#include "resident_weights.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -27,15 +29,17 @@ size_t kvBytes(const Qwen4Config &c) {
 }
 
 // A matrix the sdot kernels take (q4, q8, or a low-bit expert format).
-Matrix quantized(const ModelFile &model, const std::string &name, size_t rows, size_t cols) {
-    const Matrix m = loadMatrix(model, name, rows, cols);
+Matrix quantized(const ResidentWeights *res, const ModelFile &model, const std::string &name, size_t rows, size_t cols) {
+    Matrix m = loadMatrix(model, name, rows, cols);
+    if (res) m.data = res->rebase(m.data);
     require(isQuantized(m.dtype), name + " is " + dtypeName(m.dtype) + ": convert the model with --dtype q4");
     return m;
 }
 
 // One of the few matrices the converter leaves in f32.
-Matrix f32Matrix(const ModelFile &model, const std::string &name, size_t rows, size_t cols) {
-    const Matrix m = loadMatrix(model, name, rows, cols);
+Matrix f32Matrix(const ResidentWeights *res, const ModelFile &model, const std::string &name, size_t rows, size_t cols) {
+    Matrix m = loadMatrix(model, name, rows, cols);
+    if (res) m.data = res->rebase(m.data);
     require(m.dtype == DType::F32, name + " is " + dtypeName(m.dtype) + ", expected f32");
     return m;
 }
@@ -61,13 +65,12 @@ using qwen4::silu;
 
 // The n-gram rows of the current token, read on a thread of their own.
 struct Qwen4Engine::PleRead {
-    std::thread thread;
-    std::string error;
-    double seconds = 0;
+    std::vector<std::thread> threads;
+    std::vector<std::string> errors;
 };
 
 const char *Qwen4Engine::partName(int part) {
-    static const char *names[kParts] = {"ple (compute)", "ple n-gram read (wait)", "stream mixers", "deltanet", "attention",
+    static const char *names[kParts] = {"ple (compute)", "ple n-gram read (wait)", "stream mixers (elementwise)", "stream mixers (products)", "deltanet (conv, state)", "deltanet (products)", "attention",
         "router + shared", "experts", "head", "embedding, residuals"};
     return names[part];
 }
@@ -79,15 +82,23 @@ void Qwen4Engine::lap(int part) {
     mark_ = now;
 }
 
-Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options)
-    : Qwen4Engine(model, options, Qwen4Config::fromJson(model.config())) {}
+Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, bool resident)
+    : Qwen4Engine(model, options, Qwen4Config::fromJson(model.config()), resident) {}
+
+size_t Qwen4Engine::residentBytes() const { return resident_ ? resident_->bytes() : 0; }
 
 Qwen4Engine::~Qwen4Engine() {
-    if (pleRead_ && pleRead_->thread.joinable()) pleRead_->thread.join();
+    if (pleRead_)
+        for (std::thread &t : pleRead_->threads)
+            if (t.joinable()) t.join();
 }
 
-Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, Qwen4Config config)
+Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, Qwen4Config config, bool resident)
     : Engine(model, options, kvBytes(config)), config_(std::move(config)) {
+    // The weights in memory of our own, but the embedding: a token reads one row of it.
+    if (resident)
+        resident_ = std::make_unique<ResidentWeights>(model, [](const TensorInfo &t) { return t.name.find("embed_tokens") == std::string::npos; });
+    const ResidentWeights *res = resident_.get();
     const Qwen4Config &c = config_;
     options_.maxContext = std::min(options_.maxContext, c.indexerBudget);
     const size_t d = c.hiddenSize, hcd = size_t(c.hcCount) * d, hd = c.headDim, E = c.numExperts, ff = c.moeIntermediate;
@@ -98,16 +109,16 @@ Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, Qwen4Config co
         "unsupported dimensions");
     require(c.hcCount <= 16, "hc_count above 16");
 
-    embed_ = quantized(model, kPrefix + "embed_tokens.weight", c.vocabSize, d);
-    head_ = quantized(model, "lm_head.weight", c.vocabSize, d);
+    embed_ = quantized(res, model, kPrefix + "embed_tokens.weight", c.vocabSize, d);
+    head_ = quantized(res, model, "lm_head.weight", c.vocabSize, d);
     invFreq_ = invFrequencies(c.ropeTheta, c.rotaryDim / 2, c.rotaryDim);
 
     const auto loadMixer = [&](const std::string &p, bool inject) {
         Mixer m;
         m.norm = offsetNorm(model, p + "hc_norm.weight", hcd);
-        m.down = quantized(model, p + "input_mix_weight_down.weight", c.hcLowRank, hcd);
-        m.up = quantized(model, p + "input_mix_weight_up.weight", hcd, c.hcLowRank);
-        if (inject) m.inject = f32Matrix(model, p + "block_inject_weight.weight", c.hcCount, hcd);
+        m.down = quantized(res, model, p + "input_mix_weight_down.weight", c.hcLowRank, hcd);
+        m.up = quantized(res, model, p + "input_mix_weight_up.weight", hcd, c.hcLowRank);
+        if (inject) m.inject = f32Matrix(res, model, p + "block_inject_weight.weight", c.hcCount, hcd);
         return m;
     };
     finalMix_ = loadMixer(kPrefix + "hyper_connection_mixer.", false);
@@ -121,32 +132,32 @@ Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, Qwen4Config co
         l.mlpMix = loadMixer(p + "mlp_hyper_connection.", true);
         if (l.full) {
             const std::string a = p + "self_attn.";
-            l.attn.q = quantized(model, a + "q_proj.weight", size_t(c.numHeads) * hd * 2, d);
-            l.attn.k = quantized(model, a + "k_proj.weight", kvDim, d);
-            l.attn.v = quantized(model, a + "v_proj.weight", kvDim, d);
-            l.attn.o = quantized(model, a + "o_proj.weight", d, qDim);
+            l.attn.q = quantized(res, model, a + "q_proj.weight", size_t(c.numHeads) * hd * 2, d);
+            l.attn.k = quantized(res, model, a + "k_proj.weight", kvDim, d);
+            l.attn.v = quantized(res, model, a + "v_proj.weight", kvDim, d);
+            l.attn.o = quantized(res, model, a + "o_proj.weight", d, qDim);
             l.attn.qNorm = offsetNorm(model, a + "q_norm.weight", hd);
             l.attn.kNorm = offsetNorm(model, a + "k_norm.weight", hd);
             l.attn.keys.reset(new uint16_t[slots * kvDim]); // pages are only touched as positions are written
             l.attn.values.reset(new uint16_t[slots * kvDim]);
         } else {
             const std::string a = p + "linear_attn.";
-            l.delta.qkv = quantized(model, a + "in_proj_qkv.weight", channels, d);
-            l.delta.z = quantized(model, a + "in_proj_z.weight", valueDim, d);
-            l.delta.b = quantized(model, a + "in_proj_b.weight", c.linearValueHeads, d);
-            l.delta.a = quantized(model, a + "in_proj_a.weight", c.linearValueHeads, d);
-            l.delta.out = quantized(model, a + "out_proj.weight", d, valueDim);
+            l.delta.qkv = quantized(res, model, a + "in_proj_qkv.weight", channels, d);
+            l.delta.z = quantized(res, model, a + "in_proj_z.weight", valueDim, d);
+            l.delta.b = quantized(res, model, a + "in_proj_b.weight", c.linearValueHeads, d);
+            l.delta.a = quantized(res, model, a + "in_proj_a.weight", c.linearValueHeads, d);
+            l.delta.out = quantized(res, model, a + "out_proj.weight", d, valueDim);
             l.delta.conv = loadVector(model, a + "conv1d.weight", channels * c.linearConvKernel);
             l.delta.aLog = loadVector(model, a + "A_log", c.linearValueHeads);
             l.delta.dtBias = loadVector(model, a + "dt_bias", c.linearValueHeads);
             l.delta.norm = loadVector(model, a + "norm.weight", c.linearValueDim); // plain w, not 1 + w
         }
         const std::string m = p + "mlp.";
-        l.moe.router = quantized(model, m + "gate.weight", E, d);
-        l.moe.sharedGate = quantized(model, m + "shared_expert.gate_proj.weight", c.sharedIntermediate, d);
-        l.moe.sharedUp = quantized(model, m + "shared_expert.up_proj.weight", c.sharedIntermediate, d);
-        l.moe.sharedDown = quantized(model, m + "shared_expert.down_proj.weight", d, c.sharedIntermediate);
-        l.moe.sharedExpertGate = f32Matrix(model, m + "shared_expert_gate.weight", 1, d);
+        l.moe.router = quantized(res, model, m + "gate.weight", E, d);
+        l.moe.sharedGate = quantized(res, model, m + "shared_expert.gate_proj.weight", c.sharedIntermediate, d);
+        l.moe.sharedUp = quantized(res, model, m + "shared_expert.up_proj.weight", c.sharedIntermediate, d);
+        l.moe.sharedDown = quantized(res, model, m + "shared_expert.down_proj.weight", d, c.sharedIntermediate);
+        l.moe.sharedExpertGate = f32Matrix(res, model, m + "shared_expert_gate.weight", 1, d);
         const TensorInfo *fused = model.find(m + "experts.gate_up_proj");
         for (size_t e = 0; e < E; e++) {
             if (fused) { // one tensor of all experts, in one dtype
@@ -154,12 +165,13 @@ Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, Qwen4Config co
                 require(g.shape == std::vector<uint64_t>{E, 2 * ff, d} && dn.shape == std::vector<uint64_t>{E, d, ff} &&
                         isQuantized(g.dtype) && isQuantized(dn.dtype),
                     "unexpected expert tensors in layer " + std::to_string(i));
-                l.moe.gateUp.push_back({model.data(g) + e * tensorBytes(g.dtype, {2 * ff, d}), g.dtype, 2 * ff, d});
-                l.moe.down.push_back({model.data(dn) + e * tensorBytes(dn.dtype, {d, ff}), dn.dtype, d, ff});
+                const uint8_t *gData = res ? res->rebase(model.data(g)) : model.data(g), *dData = res ? res->rebase(model.data(dn)) : model.data(dn);
+                l.moe.gateUp.push_back({gData + e * tensorBytes(g.dtype, {2 * ff, d}), g.dtype, 2 * ff, d});
+                l.moe.down.push_back({dData + e * tensorBytes(dn.dtype, {d, ff}), dn.dtype, d, ff});
             } else { // pim-convert --experts-plan: a tensor per expert, each in its own dtype
                 const std::string n = m + "experts." + std::to_string(e) + ".";
-                l.moe.gateUp.push_back(quantized(model, n + "gate_up_proj", 2 * ff, d));
-                l.moe.down.push_back(quantized(model, n + "down_proj", d, ff));
+                l.moe.gateUp.push_back(quantized(res, model, n + "gate_up_proj", 2 * ff, d));
+                l.moe.down.push_back(quantized(res, model, n + "down_proj", d, ff));
             }
         }
         layers_.push_back(std::move(l));
@@ -168,21 +180,21 @@ Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, Qwen4Config co
     if (c.pleLayer >= 0) {
         const std::string p = qwen4PlePrefix(c);
         ple_.table = loadNGramTable(model, c);
-        ple_.key = quantized(model, p + "key_proj.weight", hcd, c.pleEmbedDim);
-        ple_.value = quantized(model, p + "value_proj.weight", d, c.pleEmbedDim);
+        ple_.key = quantized(res, model, p + "key_proj.weight", hcd, c.pleEmbedDim);
+        ple_.value = quantized(res, model, p + "value_proj.weight", d, c.pleEmbedDim);
         ple_.normKey = offsetNorm(model, p + "norm_key.weight", hcd);
         ple_.normQuery = offsetNorm(model, p + "norm_query.weight", hcd);
         ple_.normConv = offsetNorm(model, p + "norm_conv.weight", hcd);
         ple_.conv = loadVector(model, p + "conv1d.weight", hcd * c.pleConvKernel);
         pleRows_.resize(size_t(c.pleEmbedDim));
-        pleKey_.resize(hcd), pleValue_.resize(d), pleQuery_.resize(hcd), pleGated_.resize(hcd), pleNormed_.resize(hcd);
+        pleKey_.resize(hcd), pleConv_.resize(hcd), pleValue_.resize(d), pleQuery_.resize(hcd), pleGated_.resize(hcd), pleNormed_.resize(hcd);
     }
 
     x_.resize(d), out_.resize(d), h_.resize(hcd), hn_.resize(hcd), low_.resize(size_t(c.hcLowRank)), weights_.resize(hcd);
     logits_.resize(size_t(c.vocabSize));
     raw_.resize(channels), qkv_.resize(channels), zv_.resize(valueDim), bv_.resize(c.linearValueHeads),
         av_.resize(c.linearValueHeads), o_.resize(valueDim);
-    qg_.resize(qDim * 2), kv_k_.resize(kvDim), kv_v_.resize(kvDim), attended_.resize(qDim);
+    gates_.resize(qDim), qg_.resize(qDim * 2), kv_k_.resize(kvDim), kv_v_.resize(kvDim), attended_.resize(qDim);
     scores_.resize(size_t(c.numHeads) * slots);
     cos_.resize(size_t(c.rotaryDim) / 2), sin_.resize(size_t(c.rotaryDim) / 2);
     const size_t k = size_t(c.expertsPerToken);
@@ -258,13 +270,18 @@ void Qwen4Engine::mix(const Mixer &m, const float *h, float *x, float *inject) {
     const size_t d = c.hiddenSize, hc = size_t(c.hcCount);
     std::copy(h, h + hc * d, hn_.begin());
     for (size_t s = 0; s < hc; s++) rmsnorm(hn_.data() + s * d, m.norm.data() + s * d, d, c.normEps);
+    lap(kMix);
     products({{&m.down, low_.data()}}, hn_.data(), 1);
-    for (float &v : low_) v = silu(v / float(hc));
+    lap(kMixProducts);
+    for (float &v : low_) v /= float(hc);
+    qwen4::siluInPlace(low_.data(), low_.size());
     products({{&m.up, weights_.data()}}, low_.data(), 1);
+    lap(kMixProducts);
     const float inv = 1.0f / float(hc);
+    qwen4::sigmoidInPlace(weights_.data(), hc * d);
     for (size_t j = 0; j < d; j++) {
         float sum = 0;
-        for (size_t s = 0; s < hc; s++) sum += sigmoid(weights_[s * d + j]) * hn_[s * d + j];
+        for (size_t s = 0; s < hc; s++) sum += weights_[s * d + j] * hn_[s * d + j];
         x[j] = sum * inv;
     }
     if (inject) {
@@ -280,13 +297,16 @@ void Qwen4Engine::deltaNet(DeltaNet &l, const float *x, float *out) {
     const size_t nk = c.linearKeyHeads, nv = c.linearValueHeads, dk = c.linearKeyDim, dv = c.linearValueDim;
     const size_t keyDim = nk * dk, valueDim = nv * dv, channels = 2 * keyDim + valueDim, K = c.linearConvKernel;
 
+    lap(kOther);
     products({{&l.qkv, raw_.data()}, {&l.z, zv_.data()}, {&l.b, bv_.data()}, {&l.a, av_.data()}}, x, 1);
+    lap(kDeltaProducts);
     // causal depthwise conv over the last K inputs (state oldest first), then silu
     for (size_t ch = 0; ch < channels; ch++) {
         float sum = l.conv[ch * K + K - 1] * raw_[ch];
         for (size_t k = 0; k + 1 < K; k++) sum += l.conv[ch * K + k] * l.convState[k * channels + ch];
-        qkv_[ch] = silu(sum);
+        qkv_[ch] = sum;
     }
+    qwen4::siluInPlace(qkv_.data(), channels);
     std::copy(l.convState.begin() + channels, l.convState.end(), l.convState.begin());
     std::copy(raw_.begin(), raw_.end(), l.convState.end() - channels);
 
@@ -298,6 +318,7 @@ void Qwen4Engine::deltaNet(DeltaNet &l, const float *x, float *out) {
         for (size_t i = 0; i < dk; i++) q[h * dk + i] *= qScale;
     }
     const size_t group = nv / nk;
+    qwen4::sigmoidInPlace(zv_.data(), valueDim);
     pool_.parallelFor(
         nv, 1,
         [&](size_t begin, size_t end) {
@@ -309,12 +330,13 @@ void Qwen4Engine::deltaNet(DeltaNet &l, const float *x, float *out) {
                     std::exp(g), beta, dk, dv, oh);
                 // gated RMSNorm: rmsnorm(o) * w * sigmoid(z)
                 rmsnorm(oh, l.norm.data(), dv, c.normEps);
-                for (size_t j = 0; j < dv; j++) oh[j] *= sigmoid(zv_[h * dv + j]);
+                for (size_t j = 0; j < dv; j++) oh[j] *= zv_[h * dv + j];
             }
         },
         options_.threads);
-    products({{&l.out, out}}, o_.data(), 1);
     lap(kDelta);
+    products({{&l.out, out}}, o_.data(), 1);
+    lap(kDeltaProducts);
 }
 
 void Qwen4Engine::attention(Attention &l, const float *x, float *out) {
@@ -337,17 +359,19 @@ void Qwen4Engine::attention(Attention &l, const float *x, float *out) {
     toF16(kv_v_.data(), l.values.get() + pos * kvDim, kvDim);
 
     const float scale = 1.0f / std::sqrt(float(hd));
+    for (size_t h = 0; h < heads; h++) std::copy(qg_.begin() + h * 2 * hd + hd, qg_.begin() + (h + 1) * 2 * hd, gates_.begin() + h * hd);
+    qwen4::sigmoidInPlace(gates_.data(), heads * hd);
     pool_.parallelFor(
         heads, 1,
         [&](size_t begin, size_t end) {
             for (size_t h = begin; h < end; h++) {
                 const size_t offset = (h / group) * hd;
-                const float *qh = qg_.data() + h * 2 * hd, *gate = qh + hd;
+                const float *qh = qg_.data() + h * 2 * hd;
                 float *o = attended_.data() + h * hd;
                 const float total = attendF16(qh, l.keys.get() + offset, l.values.get() + offset, 0, pos + 1, slots, kvDim, hd,
                     scale, scores_.data() + h * slots, o);
                 const float inv = 1.0f / total;
-                for (size_t j = 0; j < hd; j++) o[j] *= inv * sigmoid(gate[j]);
+                for (size_t j = 0; j < hd; j++) o[j] *= inv * gates_[h * hd + j];
             }
         },
         options_.threads);
@@ -376,7 +400,7 @@ void Qwen4Engine::moe(const Moe &l, const float *x, float *out) {
         [&](int a, int b) { return probs[a] > probs[b] || (probs[a] == probs[b] && a < b); });
     double chosen = 0;
     for (size_t i = 0; i < k; i++) chosen += probs[order[i]];
-    for (size_t j = 0; j < sf; j++) sharedGate_[j] = silu(sharedGate_[j]) * sharedUp_[j];
+    qwen4::siluMul(sharedGate_.data(), sharedUp_.data(), sharedGate_.data(), sf);
     quantizeActivations(std::span(sharedGate_.data(), sf), acts_[k]);
     lap(kRouter);
 
@@ -389,7 +413,7 @@ void Qwen4Engine::moe(const Moe &l, const float *x, float *out) {
     std::vector<float> act(ff);
     for (size_t i = 0; i < k; i++) {
         const float *g = gu_.data() + i * 2 * ff;
-        for (size_t j = 0; j < ff; j++) act[j] = silu(g[j]) * g[ff + j];
+        qwen4::siluMul(g, g + ff, act.data(), ff);
         quantizeActivations(act, acts_[i]);
     }
     // step 3: their down projections, each on its own activations, and the shared expert's
@@ -423,27 +447,30 @@ void Qwen4Engine::startPleRead(int32_t token) {
     h.rows(hist, rows->data());
     if (!pleRead_) pleRead_ = std::make_unique<PleRead>();
     PleRead &r = *pleRead_;
-    r.error.clear();
-    r.seconds = 0;
     (void)c;
-    r.thread = std::thread([this, rows, heads, width, &r] {
-        const auto start = std::chrono::steady_clock::now();
-        try {
-            for (size_t i = 0; i < heads; i++) {
-                if (ple_.files.empty()) ple_.table.readRow((*rows)[i], pleRows_.data() + i * width);
-                else ple_.files[ple_.fileOfHead[i]].read((*rows)[i], pleRows_.data() + i * width);
+    // Several reads in flight: one 4 KiB O_DIRECT read waits ~0.3 ms on the SD card, 16 in a row did not overlap layer 0.
+    constexpr size_t kReaders = 4;
+    r.errors.assign(kReaders, std::string());
+    r.threads.clear();
+    for (size_t t = 0; t < kReaders; t++)
+        r.threads.emplace_back([this, rows, heads, width, t, &r] {
+            try {
+                for (size_t i = t; i < heads; i += kReaders) {
+                    if (ple_.files.empty()) ple_.table.readRow((*rows)[i], pleRows_.data() + i * width);
+                    else ple_.files[ple_.fileOfHead[i]].read((*rows)[i], pleRows_.data() + i * width);
+                }
+            } catch (const std::exception &e) {
+                r.errors[t] = e.what();
             }
-        } catch (const std::exception &e) {
-            r.error = e.what();
-        }
-        r.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    });
+        });
 }
 
 void Qwen4Engine::finishPleRead() {
     PleRead &r = *pleRead_;
-    r.thread.join();
-    if (!r.error.empty()) throw std::runtime_error("qwen4 engine: n-gram read: " + r.error);
+    for (std::thread &t : r.threads) t.join();
+    r.threads.clear();
+    for (const std::string &e : r.errors)
+        if (!e.empty()) throw std::runtime_error("qwen4 engine: n-gram read: " + e);
 }
 
 void Qwen4Engine::ple(float *h) {
@@ -474,8 +501,10 @@ void Qwen4Engine::ple(float *h) {
     for (size_t ch = 0; ch < hcd; ch++) {
         float sum = ple_.conv[ch * K + K - 1] * pleNormed_[ch];
         for (size_t k = 0; k + 1 < K; k++) sum += ple_.conv[ch * K + k] * ple_.convState[(k * dilation) * hcd + ch];
-        h[ch] += pleGated_[ch] + silu(sum);
+        pleConv_[ch] = sum;
     }
+    qwen4::siluInPlace(pleConv_.data(), hcd);
+    for (size_t ch = 0; ch < hcd; ch++) h[ch] += pleGated_[ch] + pleConv_[ch];
     if (back > 0) {
         std::copy(ple_.convState.begin() + hcd, ple_.convState.end(), ple_.convState.begin());
         std::copy(pleNormed_.begin(), pleNormed_.end(), ple_.convState.end() - hcd);

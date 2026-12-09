@@ -167,6 +167,23 @@ NGramFile::NGramFile(const std::string &path) : path_(path) {
         info_ = NGramFileInfo{DType(h.dtype), h.cols, h.firstHead, h.headCount, h.firstRow, h.rowCount};
         require(h.rowBytes == info_.rowBytes() && h.rowsPerPage == info_.rowsPerPage(), path + ": inconsistent header");
         struct stat st;
+        // Rows are whole pages: read them past the page cache (O_DIRECT), which the model's weights should not
+        // share with a table of 11.7 GB. A file system that refuses it gets plain reads.
+#ifdef O_DIRECT
+        {
+            const int direct = ::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+            if (direct >= 0) {
+                alignas(4096) static thread_local uint8_t probe[kNGramPage];
+                if (::pread(direct, probe, kNGramPage, 0) == ssize_t(kNGramPage)) {
+                    ::close(fd_);
+                    fd_ = direct;
+                    direct_ = true;
+                } else {
+                    ::close(direct);
+                }
+            }
+        }
+#endif
         require(::fstat(fd_, &st) == 0 && uint64_t(st.st_size) == info_.fileBytes(),
             path + ": size does not match its header (truncated?)");
 #ifdef POSIX_FADV_RANDOM
@@ -182,17 +199,25 @@ NGramFile::~NGramFile() {
     if (fd_ >= 0) ::close(fd_);
 }
 
-NGramFile::NGramFile(NGramFile &&other) noexcept : path_(std::move(other.path_)), fd_(other.fd_), info_(other.info_) {
+NGramFile::NGramFile(NGramFile &&other) noexcept
+    : path_(std::move(other.path_)), fd_(other.fd_), info_(other.info_), direct_(other.direct_) {
     other.fd_ = -1;
 }
 
 void NGramFile::read(uint64_t row, float *out) const {
     require(info_.holds(row), path_ + ": row " + std::to_string(row) + " is not in this file");
-    uint8_t bytes[kNGramPage];
+    alignas(4096) uint8_t page[kNGramPage];
     const size_t n = info_.rowBytes();
-    const ssize_t got = ::pread(fd_, bytes, n, off_t(info_.rowOffset(row - info_.firstRow)));
+    const uint64_t offset = info_.rowOffset(row - info_.firstRow);
+    if (direct_) { // the row's page, aligned
+        const uint64_t start = offset / kNGramPage * kNGramPage;
+        require(::pread(fd_, page, kNGramPage, off_t(start)) == ssize_t(kNGramPage), path_ + ": read failed");
+        decodeNGramRow(page + (offset - start), info_.dtype, info_.cols, out);
+        return;
+    }
+    const ssize_t got = ::pread(fd_, page, n, off_t(offset));
     require(got == ssize_t(n), path_ + ": read failed");
-    decodeNGramRow(bytes, info_.dtype, info_.cols, out);
+    decodeNGramRow(page, info_.dtype, info_.cols, out);
 }
 
 } // namespace pi

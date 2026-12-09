@@ -105,6 +105,7 @@ void ModelFile::openFolder(const std::string &path) {
 
 void ModelFile::openPim(const std::string &path) {
     file_ = MappedFile(path);
+    pimPath_ = path;
     size_ = file_.size();
     Reader r(file_.data(), file_.size());
     if (r.text(4) != std::string(kModelMagic, 4)) throw std::runtime_error("not a .pim model file: " + path);

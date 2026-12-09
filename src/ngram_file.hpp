@@ -63,6 +63,7 @@ public:
 
     const NGramFileInfo &info() const { return info_; }
     const std::string &path() const { return path_; }
+    bool direct() const { return direct_; }
     // Table row r (info().holds(r)) as cols f32. Safe to call from several threads at once.
     void read(uint64_t row, float *out) const;
 
@@ -70,6 +71,7 @@ private:
     std::string path_;
     int fd_ = -1;
     NGramFileInfo info_;
+    bool direct_ = false; // O_DIRECT: reads whole aligned pages
 };
 
 } // namespace pi

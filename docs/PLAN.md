@@ -761,6 +761,56 @@ What is new compared with LFM3 and Qwen3:
   - Total ~100 ms plus ~80 syncs, ~8–9 tok/s; ~60 ms plus syncs (~13 tok/s) if the small products reached the floor.
     The mixers decide 9.4's design as much as the experts: replicated, they are as many bytes as a node's experts.
 
+**9.3b Resident weights and the small products.** (`src/resident_weights.*`, `tools/pim-qwen4-bench.cpp`)
+- ✅ **Weights independent of the page cache.** `Qwen4Engine` reads every tensor but the embedding (a token reads one row)
+  with O_DIRECT into anonymous memory (`ResidentWeights`; plain reads plus fadvise DONTNEED where O_DIRECT is not
+  available), so the model is in RAM once and the page cache never holds it. mlock is tried and fails for an
+  unprivileged user (limit 8 MB); the Pi has 2 GB of zram swap, but nothing was swapped out in any run (VmSwap 0).
+  The n-gram files are read with O_DIRECT too (a row's whole 4 KiB page, aligned; plain pread if the file system
+  refuses), by 4 reader threads in parallel: one 4 KiB SD read waits ~0.3 ms and 16 in a row did not fit under layer
+  0 (PLE wait 1.2 -> 0.7 ms; 8 readers were worse, 1.5 ms).
+  - Load from the SD card: 25-33 s for 2.18 GB (~80 MB/s). pi2 page size is 16 KiB.
+  - After `drop_caches`: decode at warm speed, **19.9 tok/s steady over 1000 tokens** (250-token windows 19.89-20.03),
+    RSS flat at 2255-2258 MB, 67 MB read from storage in all 1000 tokens = the n-gram pages (64 KB a token), no weight reads.
+  - Under cache pressure (3 n-gram files, 8.8 GB, `cat`ed to /dev/null during decode): resident 12.7 tok/s throughout
+    (RSS 2250 MB; the slowdown is the SD card shared with the n-gram reads); mapped 3.4 tok/s for the first 100 tokens
+    (595 MB re-read from the card), then 11.3-11.7.
+  - Warm, mapped and resident run at the same speed (50.1-50.2 ms); the gain is that the speed does not depend on the cache.
+    Greedy output over 1000 tokens is identical (same hash).
+- ✅ **Small products: measured, then mostly not a problem.** `pim-qwen4-bench --shapes` (random matrices of the
+  engine's shapes, 384 MB of copies so that every product streams from DRAM, 4 threads):
+  0.4-1.2 MB products (mixer 8192x256, experts q3k/q2k) reach 12.2-13.3 GB/s, one per step or 8 in a step;
+  9.4 MB (DeltaNet qkv) 11.2-11.7; the 4.7 MB DeltaNet out 9.4-10.8; a 36 MB piece of the head 12.0.
+  So per-product sync and thread splitting cost little (a 34 us expert product is at 12.4 GB/s), and fusing 8 products in
+  a step gains nothing. The 42-56% of 9.3 was the cold-ish mapped run: with the model resident the same products
+  run at 80-90% of the floor in the engine.
+- ✅ **Elementwise work.** The scalar `exp` of sigmoid/silu (8192 values a mixer, the 8192 conv channels, gates) is now
+  NEON (`sigmoidInPlace`, `siluInPlace`, `siluMul` in `src/qwen4_kernels.*`, degree-6 polynomial, relative error ~1e-6,
+  unit-tested): mixers' elementwise part 1.13 -> 0.8-0.95 ms.
+- **Per-part table** (pi2, 4 threads, 256-1000 tokens, not throttled; floor at 12 GB/s):
+
+  | part | MB/token | floor ms | before ms | after ms | of floor |
+  |---|---|---|---|---|---|
+  | head | 286 | 23.84 | 25.05 | 23.3 | 102% |
+  | DeltaNet projections (x5) | 95.4 | 7.95 | 14.02 (with conv, state) | 9.5 | 83% |
+  | DeltaNet conv + state (f32 state read and written: 21 MB) | 21.0 | 1.75 | (above) | 2.6 | 67% |
+  | experts (48 a token) | 57.3 | 4.78 | 11.45 | 5.9 | 81% |
+  | stream mixers: products (x12) | 32.7 | 2.72 | 5.01 (with elementwise) | 3.0 | 91% |
+  | stream mixers: elementwise | | | | 0.9 | |
+  | attention (projections, scores) | 16.1 | 1.34 | | 1.75 | 77% |
+  | router + shared expert | 12.4 | 1.04 | | 0.9 | |
+  | PLE compute / n-gram read wait | 12.0 | 1.00 | | 1.1 / 0.8 | |
+  | **token** | 512 (+21 state) | 42.7 (44.4) | 60.1 | **50.1** | 85% (89%) |
+
+  - Decode is within 17% of the weights-only floor and 13% of the floor with the DeltaNet state's traffic (the state
+    is bytes too). Run to run it moves between 49 and 55 ms with the same binary (where the OS puts the pages: the
+    open question on bandwidth below), 50.1-50.9 in nine of eleven runs.
+  - What is left is spread thin: DeltaNet state and conv 0.9 ms over its floor, the products at 80-90%, the PLE wait.
+- ✅ **Check** (`pim-quality kernels: engine: prefill:`, 510 tokens): mean KL 0.00115, max 0.0179, top-1 94.9% (9.3: 0.00133).
+  `make test` 81/81 on the Mac and pi2.
+- **Full model on one of four nodes** (*estimate*): unchanged from 9.3 except that the mixers' 12 products cost 90%
+  of their floor, so ~25 ms for the experts + head + DeltaNet share plus mixers ~8-33 ms by how 9.4 splits them.
+
 **9.4 Four nodes.** The split above, on milestone 7's all-reduce. The check is logits equal to the one-node
 engine on the truncated model, then the full model's quality against the Mac reference.
 

@@ -79,3 +79,21 @@ TEST(qwen4_matvec_f32) {
     const Matrix bad{w.data() ? reinterpret_cast<const uint8_t *>(w.data()) : nullptr, DType::Q4, 4, 32};
     CHECK_THROWS(qwen4::matvecF32(bad, x.data(), y));
 }
+
+// The NEON exp-based maps against std::exp, over the range the model uses and far outside it.
+TEST(qwen4_sigmoid_silu) {
+    std::vector<float> x;
+    for (float v = -100; v <= 100; v += 0.37f) x.push_back(v);
+    for (float v : {0.0f, 1e-6f, -1e-6f, 88.0f, -88.0f}) x.push_back(v);
+    std::vector<float> s = x, l = x, m(x.size());
+    const std::vector<float> ones(x.size(), 2.0f);
+    qwen4::sigmoidInPlace(s.data(), s.size());
+    qwen4::siluInPlace(l.data(), l.size());
+    qwen4::siluMul(x.data(), ones.data(), m.data(), x.size());
+    for (size_t i = 0; i < x.size(); i++) {
+        const double sig = 1.0 / (1.0 + std::exp(-double(x[i])));
+        CHECK(std::fabs(s[i] - sig) <= 1e-6 * sig + 1e-30);
+        CHECK(std::fabs(l[i] - x[i] * sig) <= 1e-6 * std::fabs(x[i] * sig) + 1e-30);
+        CHECK(std::fabs(m[i] - 2 * x[i] * sig) <= 2e-6 * std::fabs(x[i] * sig) + 1e-30);
+    }
+}

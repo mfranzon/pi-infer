@@ -3,6 +3,7 @@
 #include "engine.hpp"
 #include "ngram_file.hpp"
 #include "qwen4.hpp"
+#include "resident_weights.hpp"
 
 #include <array>
 #include <chrono>
@@ -29,11 +30,15 @@ namespace pi {
 
 class Qwen4Engine : public Engine {
 public:
-    Qwen4Engine(const ModelFile &model, Options options);
+    // resident: read the weights (but the embedding) into memory of the engine's own, past the page cache
+    // (src/resident_weights.hpp); false uses the mapped file as it is.
+    Qwen4Engine(const ModelFile &model, Options options, bool resident = true);
     explicit Qwen4Engine(const ModelFile &model) : Qwen4Engine(model, Options{}) {}
     ~Qwen4Engine() override;
 
     const Qwen4Config &config() const { return config_; }
+    const ResidentWeights *resident() const { return resident_.get(); }
+    size_t residentBytes() const;
     // The n-gram table's files (pim-convert --ngram), together every head once; required before the first token
     // if the model has a PLE layer and the table is not in the model file.
     void useNGramFiles(const std::vector<std::string> &paths);
@@ -45,7 +50,7 @@ public:
     size_t kvBytesPerPosition() const override;
 
     // Where decode spends its time, accumulated over the tokens since resetProfile().
-    enum Part { kPle, kPleRead, kMix, kDelta, kAttention, kRouter, kExperts, kHead, kOther, kParts };
+    enum Part { kPle, kPleRead, kMix, kMixProducts, kDelta, kDeltaProducts, kAttention, kRouter, kExperts, kHead, kOther, kParts };
     static const char *partName(int part);
     struct Profile {
         std::array<double, kParts> seconds{};
@@ -91,7 +96,7 @@ private:
         std::array<int64_t, 2> history{};
     };
 
-    Qwen4Engine(const ModelFile &model, Options options, Qwen4Config config);
+    Qwen4Engine(const ModelFile &model, Options options, Qwen4Config config, bool resident);
     std::span<const float> forward(std::span<const int32_t> tokens, Logits logits) override;
     std::span<const float> decodeOne(int32_t token, bool computeLogits);
 
@@ -105,6 +110,7 @@ private:
     void finishPleRead();
 
     Qwen4Config config_;
+    std::unique_ptr<ResidentWeights> resident_;
     Matrix embed_, head_;
     Mixer finalMix_;
     std::vector<Layer> layers_;
@@ -118,6 +124,7 @@ private:
     std::vector<float> qg_, kv_k_, kv_v_, attended_, scores_, cos_, sin_;
     std::vector<float> routerLogits_, sharedGate_, sharedUp_, gu_, expertOut_, moeSum_;
     std::vector<QuantizedActivations> acts_; // 8 chosen experts, then the shared expert
+    std::vector<float> gates_, pleConv_;
     std::vector<float> pleRows_, pleKey_, pleValue_, pleQuery_, pleGated_, pleNormed_;
 
     struct PleRead;

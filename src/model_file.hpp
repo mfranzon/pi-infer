@@ -58,6 +58,10 @@ public:
     const TensorInfo &tensor(std::string_view name) const; // throws if missing
     const uint8_t *data(const TensorInfo &t) const { return t.data; }
     uint64_t fileSize() const { return size_; } // a folder: its tensors' bytes
+    // A .pim only (else an empty path): where the file is and where a tensor's bytes start in it, for readers
+    // that bring the weights into memory of their own (src/resident_weights.hpp).
+    const std::string &pimPath() const { return pimPath_; }
+    uint64_t fileOffset(const TensorInfo &t) const { return dataOffset_ + t.offset; }
 
 private:
     void openPim(const std::string &path);
@@ -65,6 +69,7 @@ private:
     void addTensor(TensorInfo t);
 
     MappedFile file_;
+    std::string pimPath_;
     std::unique_ptr<SafeTensorsModel> folder_;
     std::vector<std::unique_ptr<std::string>> folderFiles_; // what files_ points into, for a folder
     uint64_t size_ = 0;
