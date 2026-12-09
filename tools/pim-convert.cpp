@@ -15,6 +15,11 @@
 // dtype. --experts-down sets the down projections' (default: the same). Everything else follows --dtype, so
 // `--dtype bf16 --experts q2k` is the checkpoint with only its experts at 2.4 bits.
 //
+// --layers keeps only those layers of a Qwen4 checkpoint, renumbered from 0 (a truncated real model for one
+// machine: the embedding, final mixer and head stay, the n-gram table, the MTP head and the vision encoder
+// go; config.json's layer count, layer types and PLE layer follow). An expert plan indexes the checkpoint's
+// layers, as the plan was made.
+//
 // --ngram writes Qwen4's PLE n-gram table instead, as one file per node (src/ngram_file.hpp):
 // <out-prefix>-node<k>.ngram holds node k's heads (of N, default 4), in --dtype (default bf16). --node K writes
 // only node K's file.
@@ -48,6 +53,54 @@ struct Types {
     DType matrix = DType::BF16, head = DType::BF16;
     std::optional<DType> experts, expertsDown;
 };
+
+static const std::string kLayerPrefix = "model.language_model.layers.";
+
+// The tensor's name in a model truncated to `layers`, or nothing to leave it out.
+static std::optional<std::string> truncatedName(const std::string &name, const std::vector<int> &layers) {
+    if (name.find("ngram_embedding") != std::string::npos) return std::nullopt;
+    if (name.rfind(kLayerPrefix, 0) != 0) {
+        if (name.rfind("model.language_model.", 0) == 0 || name == "lm_head.weight") return name;
+        return std::nullopt; // the vision encoder, the MTP head
+    }
+    const int old = std::stoi(name.substr(kLayerPrefix.size()));
+    const size_t rest = name.find('.', kLayerPrefix.size());
+    for (size_t i = 0; i < layers.size(); i++)
+        if (layers[i] == old) return kLayerPrefix + std::to_string(i) + name.substr(rest);
+    return std::nullopt;
+}
+
+// config.json of the truncated model.
+static std::string truncatedConfig(const std::string &text, const std::vector<int> &layers) {
+    const json::Value root = json::parse(text);
+    json::Value::Object rootObject;
+    for (const auto &[key, value] : root.asObject()) {
+        if (key != "text_config") {
+            rootObject.push_back({key, value});
+            continue;
+        }
+        json::Value::Object cfg;
+        for (const auto &[k, v] : value.asObject()) {
+            if (k == "mtp") continue;
+            if (k == "num_hidden_layers") cfg.push_back({k, json::Value::integer(int64_t(layers.size()))});
+            else if (k == "mtp_num_hidden_layers") cfg.push_back({k, json::Value::integer(0)});
+            else if (k == "layer_types") {
+                json::Value::Array types;
+                for (int l : layers) types.push_back(v[size_t(l)]);
+                cfg.push_back({k, json::Value::array(std::move(types))});
+            } else if (k == "ple_layer_ids") {
+                json::Value::Array ids;
+                for (const json::Value &id : v.asArray())
+                    for (size_t i = 0; i < layers.size(); i++)
+                        if (layers[i] == id.asInt() - 1) ids.push_back(json::Value::integer(int64_t(i) + 1));
+                if (ids.size() != v.size()) throw std::runtime_error("--layers must keep the PLE layer");
+                cfg.push_back({k, json::Value::array(std::move(ids))});
+            } else cfg.push_back({k, v});
+        }
+        rootObject.push_back({key, json::Value::object(std::move(cfg))});
+    }
+    return json::serialize(json::Value::object(std::move(rootObject)));
+}
 
 static bool endsWith(const std::string &s, const std::string &suffix) {
     return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
@@ -108,6 +161,7 @@ int main(int argc, char **argv) {
     DType matrixType = DType::BF16;
     std::optional<DType> headType, expertsType, expertsDownType;
     std::string expertsPlan;
+    std::vector<int> keepLayers;
     Q4Scale q4Scale = Q4Scale::BestFit;
     bool ngram = false;
     int nodes = 4, node = -1;
@@ -118,6 +172,14 @@ int main(int argc, char **argv) {
             else if (arg == "--head" && i + 1 < argc) headType = parseDType(argv[++i]);
             else if (arg == "--experts" && i + 1 < argc) expertsType = parseDType(argv[++i]);
             else if (arg == "--experts-plan" && i + 1 < argc) expertsPlan = argv[++i];
+            else if (arg == "--layers" && i + 1 < argc) {
+                const std::string list = argv[++i];
+                for (size_t at = 0; at < list.size();) {
+                    const size_t comma = std::min(list.find(',', at), list.size());
+                    keepLayers.push_back(std::stoi(list.substr(at, comma - at)));
+                    at = comma + 1;
+                }
+            }
             else if (arg == "--experts-down" && i + 1 < argc) expertsDownType = parseDType(argv[++i]);
             else if (arg == "--q4-scale" && i + 1 < argc) {
                 const std::string v = argv[++i];
@@ -133,7 +195,7 @@ int main(int argc, char **argv) {
         }
         if (folder.empty() || outPath.empty()) {
             std::fprintf(stderr, "usage: pim-convert <hf-model-folder> <out.pim> [--dtype bf16|f16|f32|q8|q4] [--head <dtype>]\n"
-                                 "                   [--q4-scale maxabs|bestfit] [--experts <dtype>] [--experts-down <dtype>] [--experts-plan <file>]\n"
+                                 "                   [--q4-scale maxabs|bestfit] [--experts <dtype>] [--experts-down <dtype>] [--experts-plan <file>] [--layers 0,1,..]\n"
                                  "       pim-convert <hf-model-folder> <out-prefix> --ngram [--dtype f32|bf16|q8|q4] [--nodes N] [--node K]\n");
             return 2;
         }
@@ -146,7 +208,9 @@ int main(int argc, char **argv) {
         std::vector<EmbeddedFile> files;
         for (const char *name : kEmbeddedFiles) {
             const std::filesystem::path p = std::filesystem::path(folder) / name;
-            if (files.size() < 2 || std::filesystem::exists(p)) files.push_back({name, readTextFile(p.string())});
+            const std::filesystem::path compat = std::filesystem::path(folder) / "tokenizer-compat" / name; // Qwen4's checkpoint
+            const std::filesystem::path &from = std::filesystem::exists(p) ? p : compat;
+            if (files.size() < 2 || std::filesystem::exists(from)) files.push_back({name, readTextFile(from.string())});
         }
         const bool hasTemplate = std::any_of(files.begin(), files.end(),
             [](const EmbeddedFile &f) { return f.name == "chat_template.jinja"; });
@@ -157,6 +221,8 @@ int main(int argc, char **argv) {
             const json::Value *chatTemplate = parsed.find("chat_template");
             if (chatTemplate && chatTemplate->isString()) files.push_back({"chat_template.jinja", chatTemplate->asString()});
         }
+        const json::Value sourceConfig = json::parse(files[0].content);
+        if (!keepLayers.empty()) files[0].content = truncatedConfig(files[0].content, keepLayers);
         const json::Value config = json::parse(files[0].content);
         const Tokenizer tokenizer = Tokenizer::fromJsonText(files[1].content);
         const SafeTensorsModel source(folder);
@@ -171,21 +237,27 @@ int main(int argc, char **argv) {
         uint64_t totalBytes = 0;
         std::optional<ExpertPlan> plan;
         if (!expertsPlan.empty()) {
-            const json::Value *text = config.find("text_config");
-            const json::Value &c = text ? *text : config;
+            const json::Value *text = sourceConfig.find("text_config");
+            const json::Value &c = text ? *text : sourceConfig; // the plan indexes the checkpoint's layers
             plan = ExpertPlan::load(expertsPlan, configInt(c, "num_hidden_layers", "qwen4"), configInt(c, "num_experts", "qwen4"));
         }
         for (const SourceTensor *t : order) {
+            std::string outName = t->name;
+            if (!keepLayers.empty()) {
+                const std::optional<std::string> mapped = truncatedName(t->name, keepLayers);
+                if (!mapped) continue;
+                outName = *mapped;
+            }
             const bool gateUpTensor = endsWith(t->name, ".experts.gate_up_proj"), downTensor = endsWith(t->name, ".experts.down_proj");
             if (plan && (gateUpTensor || downTensor) && t->shape.size() == 3) {
                 const size_t at = t->name.find(".layers.") + 8;
                 const int layer = std::stoi(t->name.substr(at));
-                const size_t rows = t->shape[1], cols = t->shape[2], suffix = t->name.rfind(".experts.");
+                const size_t rows = t->shape[1], cols = t->shape[2];
                 for (size_t e = 0; e < t->shape[0]; e++) {
                     const auto types = plan->at(layer, int(e));
                     const DType dtype = downTensor ? types.second : types.first;
                     if (isQuantized(dtype) && !canQuantize(dtype, rows, cols)) throw std::runtime_error("cannot quantize " + t->name);
-                    const std::string name = t->name.substr(0, suffix) + ".experts." + std::to_string(e) + "." +
+                    const std::string name = outName.substr(0, outName.rfind(".experts.")) + ".experts." + std::to_string(e) + "." +
                         (downTensor ? "down_proj" : "gate_up_proj");
                     plans.push_back(TensorPlan{name, dtype, {rows, cols}, [t, e, rows, cols, dtype, q4Scale](uint8_t *dst) {
                         const size_t n = rows * cols, srcBytes = n * dtypeSize(t->dtype);
@@ -202,7 +274,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             const DType dtype = targetDType(*t, types);
-            plans.push_back(TensorPlan{t->name, dtype, t->shape, [t, dtype, q4Scale](uint8_t *dst) {
+            plans.push_back(TensorPlan{outName, dtype, t->shape, [t, dtype, q4Scale](uint8_t *dst) {
                 fillTensor(*t, dtype, q4Scale, dst);
             }});
             totalBytes += tensorBytes(dtype, t->shape);

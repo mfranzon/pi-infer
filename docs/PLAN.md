@@ -722,8 +722,44 @@ What is new compared with LFM3 and Qwen3:
   first and last layers were not tried at q3k preferentially), more routing text for the placement, activation-weighted
   scales, replication of hot experts, the same on the Pis.
 
-**9.3 One-node engine.** `Qwen4Engine`, on a truncated real model that fits one Pi: ~8 layers at q2,
-~2 GB. Decode and prefill are checked against the truncated reference, as in 8.3.
+**9.3 One-node engine.** `Qwen4Engine` (`src/qwen4_engine.*`, kernels in `src/qwen4_kernels.*`).
+- ✅ **Truncated model:** `pim-convert <checkpoint> models/qwen4-t6-mixA.pim --dtype q4 --layers 0,1,2,3,4,5
+  --experts-plan plans/mix-both-searched.plan`: real layers 0–5 renumbered, the real embedding and head, q4 matrices,
+  mix A's experts, 2.59 GB. It holds every block kind: the PLE layer 1, the attention layer 3, DeltaNet, MoE in every
+  layer. 8 layers would be ~3.15 GB, too big for one Pi. The n-gram table comes from the four q4 node files (11.7 GB).
+- ✅ **The engine:** 4-stream mixers, DeltaNet (f32 state, causal conv), attention (f16 cache, output gate, partial
+  RoPE), top-8 routing, the gated shared expert, the low-bit expert kernels. The 16 n-gram rows are read with pread on
+  a helper thread from when the token arrives, so the read overlaps layer 0. `checkpoint`/`restore` and a per-part
+  profiler are in.
+  - Skipped: batched prefill. `prefill` runs a token at a time; the low-bit formats have no matmul kernel, and each
+    token picks different experts.
+- ✅ **Check** (`pim-quality kernels: engine: prefill:` on a 510-token text): engine against the reference on the same
+  weights, mean KL 0.00133, max 0.0525, top-1 93.7%; prefill identical. The 6-layer model is a poor predictor (ppl
+  ~31000), so near-tied logits probably explain the top-1; not confirmed. `make test` 79/79 on the Mac and pi2.
+- ✅ **Speed on pi2** (`pim-qwen4-bench --threads 4 --tokens 128`, not throttled, the model already in the page cache):
+  **16.6 tok/s, 60.1 ms per token** against a floor of 42.7 ms (512 MB read per token at 12 GB/s).
+
+  | part | ms/token | MB/token | floor ms | of floor |
+  |---|---|---|---|---|
+  | head (248k × 2048, q4) | 25.05 | 286 | 23.8 | 95% |
+  | DeltaNet ×5 (projections) | 14.02 | 94.5 | 7.9 | 56% |
+  | experts (48 a token, mix A) | 11.45 | 57.3 | 4.8 | 42% |
+  | stream mixers ×12 | 5.01 | 28.3 | 2.4 | 47% |
+  | attention, router + shared, PLE compute, PLE read wait | 4.32 | | | |
+
+  - The one big matrix runs at the floor; the small ones (0.4–17 MB) at 42–56%. That is the first thing to fix.
+  - **Cold, the experts come from the SD card.** The weights are mapped; right after the n-gram files were copied the
+    page cache held the table, not the model, and decode ran at 6.1 tok/s (experts 115 ms). On a node the table's
+    preads also go through the page cache and can push rarely routed experts out. So: weights read into memory (or
+    mlock'd), n-gram reads with O_DIRECT (rows are already in whole 4 KiB pages).
+- **The full model on one of four nodes** (*estimate*, from this table at today's efficiency):
+  - head / 4: ~6 ms
+  - experts: 40 layers at the busiest node's 3.16 of 8: ~30 ms (floor 12.6)
+  - DeltaNet: 30 layers / 4: ~21 ms (floor 11.8)
+  - attention 10 layers / 4, router and shared expert, PLE: ~10 ms
+  - stream mixers: 4.7 MB a layer, ~33 ms if every node runs all 40 layers' (floor 15.7), ~8 ms if split
+  - Total ~100 ms plus ~80 syncs, ~8–9 tok/s; ~60 ms plus syncs (~13 tok/s) if the small products reached the floor.
+    The mixers decide 9.4's design as much as the experts: replicated, they are as many bytes as a node's experts.
 
 **9.4 Four nodes.** The split above, on milestone 7's all-reduce. The check is logits equal to the one-node
 engine on the truncated model, then the full model's quality against the Mac reference.

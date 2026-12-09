@@ -2,6 +2,7 @@
 #include "engine_ops.hpp"
 #include "lfm3_engine.hpp"
 #include "qwen3_engine.hpp"
+#include "qwen4_engine.hpp"
 #include "quant.hpp"
 
 #include <unistd.h>
@@ -75,6 +76,7 @@ std::unique_ptr<Engine> createEngine(const ModelFile &model, Engine::Options opt
     const std::string &type = model.config()["model_type"].asString();
     if (type == "lfm3") return std::make_unique<Lfm3Engine>(model, options);
     if (type == "qwen3") return std::make_unique<Qwen3Engine>(model, options);
+    if (type == "qwen4_moe") return std::make_unique<Qwen4Engine>(model, options);
     throw std::runtime_error("unsupported model_type " + type);
 }
 

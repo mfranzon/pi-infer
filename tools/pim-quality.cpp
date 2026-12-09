@@ -35,6 +35,7 @@
 #include "mapped_file.hpp"
 #include "model.hpp"
 #include "qwen4.hpp"
+#include "qwen4_engine.hpp"
 #include "tokenizer.hpp"
 
 #include <algorithm>
@@ -246,9 +247,13 @@ int main(int argc, char **argv) {
                 qwen4->quantizeExperts(experts->first, experts->second);
             }
             if (!cached && !ngramFiles.empty()) {
-                auto *qwen4 = dynamic_cast<Qwen4Reference *>(m.reference.get());
-                if (!qwen4) throw std::runtime_error(p + ": #ngram= is for the Qwen4 reference");
-                qwen4->useNGramFiles(ngramFiles);
+                if (auto *engine4 = dynamic_cast<Qwen4Engine *>(m.engine.get())) {
+                    engine4->useNGramFiles(ngramFiles);
+                } else {
+                    auto *qwen4 = dynamic_cast<Qwen4Reference *>(m.reference.get());
+                    if (!qwen4) throw std::runtime_error(p + ": #ngram= is for the Qwen4 models");
+                    qwen4->useNGramFiles(ngramFiles);
+                }
             }
             models.push_back(std::move(m));
         }
