@@ -1,6 +1,7 @@
 #pragma once
 
 #include "engine.hpp"
+#include "net.hpp"
 #include "ngram_file.hpp"
 #include "qwen4.hpp"
 #include "resident_weights.hpp"
@@ -24,15 +25,40 @@
 // node files with pread on a helper thread started when the token arrives, so the read overlaps the layers
 // before the PLE layer.
 //
+// Four nodes (Qwen4Cluster, docs/PLAN.md 9.4): tensor parallelism over a Mesh. Every node holds the residual stream
+// and the 4-stream mixers (replicated: their cost is lower than syncing them), and a slice of everything else:
+// its experts (a placement: node_of[layer][expert]), the DeltaNet value and key heads, the attention query heads
+// (and the KV head they use), a slice of the shared expert, of the PLE's table heads and of the vocabulary. Each
+// block ends in one all-reduce of its 2048 outputs: two a layer. Rank 0 takes the tokens (the others `follow()`)
+// and gathers the head's logits, as the top candidates of each node or whole.
+//
 // A batch of n tokens is n decodes: there is no batched prefill (the experts of a batch differ per token, and
 // the low-bit formats have no matmul kernel yet).
 namespace pi {
+
+// Which node holds which routed expert: node_of[layer][expert] in 0..3 (plans/placement.json); for fewer nodes the
+// owner is node_of * nodes / 4.
+struct ExpertPlacement {
+    std::vector<std::vector<uint8_t>> nodeOf;
+    static ExpertPlacement load(const std::string &path);
+};
+
+struct Qwen4Cluster {
+    Mesh *mesh = nullptr; // the cluster; rank 0 is the front node
+    ExpertPlacement placement;
+    // Candidates each node sends rank 0 from its logits: the engine returns -inf for the others (exact for greedy
+    // decoding and for top-k / top-p sampling within topK candidates). 0: every logit goes to rank 0.
+    int topK = 64;
+};
 
 class Qwen4Engine : public Engine {
 public:
     // resident: read the weights (but the embedding) into memory of the engine's own, past the page cache
     // (src/resident_weights.hpp); false uses the mapped file as it is.
     Qwen4Engine(const ModelFile &model, Options options, bool resident = true);
+    // One node of a cluster: loads only its slices of the weights (copied from the mapped file into memory of its
+    // own). cluster.mesh->size() must be 1, 2 or 4.
+    Qwen4Engine(const ModelFile &model, Options options, Qwen4Cluster cluster);
     explicit Qwen4Engine(const ModelFile &model) : Qwen4Engine(model, Options{}) {}
     ~Qwen4Engine() override;
 
@@ -41,7 +67,18 @@ public:
     size_t residentBytes() const;
     // The n-gram table's files (pim-convert --ngram), together every head once; required before the first token
     // if the model has a PLE layer and the table is not in the model file.
+    // In a cluster node: only this node's heads must be present.
     void useNGramFiles(const std::vector<std::string> &paths);
+
+    // Cluster: ranks above 0 call follow() and serve rank 0's decode and reset calls until it calls shutdown().
+    // Rank 0 uses the Engine interface (decode / prefill / reset); checkpoints are single-node only.
+    void follow();
+    void shutdown();
+    // Starts the per-part profile (and the mesh's sync statistics) on every node, from the next token.
+    void startProfile();
+    int rank() const { return rank_; }
+    int nodes() const { return nodes_; }
+    Mesh *mesh() const { return mesh_; }
 
     int vocabSize() const override { return config_.vocabSize; }
     void reset() override;
@@ -50,7 +87,7 @@ public:
     size_t kvBytesPerPosition() const override;
 
     // Where decode spends its time, accumulated over the tokens since resetProfile().
-    enum Part { kPle, kPleRead, kMix, kMixProducts, kDelta, kDeltaProducts, kAttention, kRouter, kExperts, kHead, kOther, kParts };
+    enum Part { kPle, kPleRead, kMix, kMixProducts, kDelta, kDeltaProducts, kAttention, kRouter, kExperts, kHead, kOther, kSyncBlock, kSyncMoe, kSyncOther, kParts };
     static const char *partName(int part);
     struct Profile {
         std::array<double, kParts> seconds{};
@@ -96,20 +133,41 @@ private:
         std::array<int64_t, 2> history{};
     };
 
-    Qwen4Engine(const ModelFile &model, Options options, Qwen4Config config, bool resident);
+    // What this node holds of the model: everything when nodes == 1.
+    struct Dims {
+        size_t nkL = 0, nvL = 0, keyDimL = 0, valueDimL = 0, channelsL = 0;  // DeltaNet heads, widths
+        size_t headsL = 0, headBegin = 0, kvBegin = 0, kvLocal = 0, kvDimL = 0, qDimL = 0; // attention
+        size_t sharedL = 0, sharedBegin = 0;                                  // shared expert width
+        size_t vocabL = 0, vocabBegin = 0;                                    // head rows
+        size_t pleCols = 0, pleHeadBegin = 0, pleHeadEnd = 0;                 // PLE: input columns, table heads
+    };
+    Qwen4Engine(const ModelFile &model, Options options, Qwen4Config config, bool resident, Qwen4Cluster *cluster);
+    void load(const ModelFile &model, bool resident);
+    std::span<const float> step(int32_t token, bool computeLogits);
+    void resetLocal();
+    // x[0, n) summed over the nodes (a no-op on one node), timed as a sync.
+    void sync(float *x, size_t n, int part);
+    bool owns(int layer, int expert) const;
     std::span<const float> forward(std::span<const int32_t> tokens, Logits logits) override;
     std::span<const float> decodeOne(int32_t token, bool computeLogits);
 
     void mix(const Mixer &m, const float *h, float *x, float *inject);
     void deltaNet(DeltaNet &l, const float *x, float *out);
     void attention(Attention &l, const float *x, float *out);
-    void moe(const Moe &l, const float *x, float *out);
+    void moe(const Moe &l, int layer, const float *x, float *out);
     void ple(float *h);
     void lap(int part);
     void startPleRead(int32_t token);
     void finishPleRead();
 
     Qwen4Config config_;
+    Mesh *mesh_ = nullptr;
+    Qwen4Cluster cluster_;
+    int rank_ = 0, nodes_ = 1;
+    Dims dm_;
+    std::vector<std::unique_ptr<uint8_t, void (*)(void *)>> arena_; // slices copied out of the model file
+    std::vector<float> fullLogits_;
+    bool stopped_ = false;
     std::unique_ptr<ResidentWeights> resident_;
     Matrix embed_, head_;
     Mixer finalMix_;
@@ -125,7 +183,7 @@ private:
     std::vector<float> routerLogits_, sharedGate_, sharedUp_, gu_, expertOut_, moeSum_;
     std::vector<QuantizedActivations> acts_; // 8 chosen experts, then the shared expert
     std::vector<float> gates_, pleConv_;
-    std::vector<float> pleRows_, pleKey_, pleValue_, pleQuery_, pleGated_, pleNormed_;
+    std::vector<float> pleRows_, pleKV_, pleQuery_, pleGated_, pleNormed_; // pleKV_: key (hc * hidden) then value (hidden)
 
     struct PleRead;
     std::unique_ptr<PleRead> pleRead_;

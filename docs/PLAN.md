@@ -299,17 +299,87 @@ grammar engine and no per-tokenizer precomputation.
 
 ## Milestone 7: several Pis
 
-Designed from measurements, not from dllama's choices:
+Designed from measurements, not from dllama's choices. Milestone 9's four-node Qwen4 is the first user of it: the
+network layer is `src/net.*` (`Mesh`), the tools `tools/pim-net.cpp` (links) and `tools/pim-qwen4-cluster.cpp`.
 
-1. Measure the links: ping-pong latency and throughput for 4–16 KB messages over TCP (NODELAY) and UDP
-   between Pis on the switch.
-2. Model it: tensor parallel needs two all-reduces of a 2048-vector per layer, 48 per token; with 4 KV heads it
-   splits over 1, 2 or 4 nodes. Decode is bandwidth-bound, so splitting the bytes should scale if the 48 syncs
-   stay cheap. Prefill can amortise one sync over many tokens.
-3. Build the smallest version that the model says wins, measure, iterate.
+**7.1 The links** (measured 2026-12-09 on the gigabit switch; use the 192.168.2.x addresses: the hostnames `pi1..pi4` resolve
+to the other network on a Pi). `pim-net ping`, 3000 round trips between pi1 and pi2, TCP with `TCP_NODELAY`:
 
-Constraint: pi1 browns out under load on its shared charger; plan for 3 nodes until it has its own supply.
-pi4 throttles on under-voltage with 4 cores of sdot (prefill), not with decode's 3 threads.
+| message | blocking p50 / p99 (us) | spinning p50 / p99 (us) |
+|---|---|---|
+| 8 B | 55 / 58 | 48 / 52 |
+| 256 B | 60 / 63 | 54 / 55 |
+| 1 KB | 89 / 101 | 82 / 83 |
+| 2 KB | 153 / 156 | 147 / 153 |
+| 8 KB | 261 / 273 | 246 / 250 |
+| 16 KB | 423 / 429 | 401 / 406 |
+| 32 KB | 671 / 694 | 673 / 680 |
+| 40 KB | 849 / 878 | 854 / 866 |
+
+- A round trip costs 55 us at the floor and about 8.3 us per KB each way: past ~8 KB the link, not the latency, is the
+  cost (1 Gbit/s is 8 us per KB). Spinning on the socket saves 5-15 us, nothing more.
+- UDP (500 round trips, spinning): 1 KB 78 us; 8 KB 237 us as one datagram, 193 us as 1472-byte frames; 16 KB 392 and
+  247 us. At best 20% under TCP for 8-16 KB, and a lost datagram needs our own retransmit: not worth it. TCP it is.
+
+**All-reduce of the real vectors** (`pim-net mesh`, one process per Pi, 3000 back-to-back all-reduces of f32; us, mean / worst
+p99 over the ranks; *direct* = everyone sends the whole vector to everyone, *rsag* = reduce-scatter then all-gather):
+
+| nodes | floats | direct, blocking | direct, spinning | rsag, blocking | rsag, spinning |
+|---|---|---|---|---|---|
+| 2 | 256 | 69* / 100 | 43 / 86 | 69 / 84 | 59 / 80 |
+| 2 | 2048 (the hidden state) | 123 / 186 | 123 / 192 | 158 / 166 | 149 / 165 |
+| 2 | 8192 (4 streams) | 341 / 383 | 335 / 364 | 403 / 428 | 390 / 406 |
+| 3 | 2048 | 226 / 293 | 223 / 294 | 216 / 242 | 211 / 237 |
+| 3 | 8192 | 721 / 1010 | 722 / 1069 | 566 / 626 | 553 / 608 |
+| 4 | 256 | 74 / 96 | 68 / 93 | 106 / 130 | 100 / 122 |
+| 4 | **2048** | 303 / 377 | 298 / 360 | **233 / 262** | **226 / 265** |
+| 4 | 8192 | 1048 / 1164 | 1040 / 1218 | 603 / 690 | 597 / 689 |
+| 4 | 10240 (PLE key + value) | 1314 / 1674 | 1310 / 1671 | 720 / 820 | 714 / 795 |
+
+(* the mean of one run has a 51 ms first-call outlier; its p50 is 58.)
+- Direct sends the whole vector to each peer, so at 4 nodes it moves 3x the bytes of rsag and loses past 2 KB; at 2 nodes
+  (one peer) it wins. Reduce-scatter / all-gather wins from 3 nodes up for every size that matters: 233 us against 303 us for
+  the 2048-vector on 4 nodes.
+- Spinning against blocking (`poll`): 3-15 us, within noise. In the engine spinning had 10-25 ms hiccups and, with pi1 as rank 0, 200 ms
+  stalls on 1-2% of the tokens that blocking did not have (see 9.4): the default is blocking.
+- Both algorithms add the vectors in rank order on every node, so every node ends with the same bits (the residual stream is
+  replicated and must stay identical): checked in `tests/test_net.cpp`.
+- The time per all-reduce in a loop is a wire-limited ~100 us per phase: a 4-node all-reduce of 8 KB is ~2 x 6 KB through
+  each node's link. Halving the bytes (f16 partial sums) would take it to ~150 us but adds an error of its own to every layer;
+  not done.
+
+**7.2 The model of a token on four nodes** (*estimate*, 2026-12-09; the per-part numbers are step 9.3b's one-node
+measurements, the syncs the all-reduce above). Qwen4 under the 9.4 split needs, for a token:
+- per layer 2 all-reduces of the 2048-vector: after the DeltaNet (or attention) out-projection, and after the MoE (the
+  experts and the shared expert's partial sums). 80 for 40 layers;
+- 1 all-reduce of 10240 floats in the PLE layer (the key and value projections of each node's 4 table heads);
+- 1 command broadcast of 16 B (rank 0's token) and 1 gather of each node's 64 best logits (512 B): ~0.05 ms and ~0.2 ms;
+- the stream mixers: 0, if each node runs all of them.
+That is 83 collectives (15 on the 6-layer model).
+
+The mixers, replicated or split? A mixer costs 0.32 ms on one node (2.7 MB of products at 90% of 12 GB/s plus ~0.08 ms of
+elementwise code), 81 of them in 40 layers: ~26 ms. Split over 4 nodes the products and elementwise work shrink to ~0.1 ms
+but the mixer then needs 2 syncs (the 256-vector of the down projection and the 2048-vector of the weighted sum) at
+~0.1 and ~0.23 ms: 0.32 ms, the same as replicated, before the stragglers' wait. Replicated.
+
+Per node, the 40-layer model (ms): head 5.8 (23.3/4), DeltaNet products 14.3 and conv/state 3.9 (30 layers, /4), attention 4.5,
+experts 15.5 (the busiest node's 3.16 of 8 on held-out text, 126.5 expert products a token at 0.123 ms), router + shared 2.7,
+mixers 26.2, PLE 0.3, residuals 2.2: **75 ms of compute**. Syncs: the 83 collectives at the benchmark's 0.23 ms are 19 ms;
+the 6-layer run (9.4) showed each all-reduce costing 0.43 ms inside the engine, ~0.2 ms more than in the loop (the nodes
+arrive at a sync together only on average: the busiest node's experts, the follower starting 40 us after rank 0), so
+**~35 ms**. Total ***estimate* ~110 ms a token, ~9 tok/s** (the 6-layer model through the same arithmetic: 20.5 ms with the
+benchmark's syncs, 23.8 ms measured).
+- Where it goes: mixers 24%, syncs 32%, experts 14%, DeltaNet 17%, head 5%. The two things to attack are the sync count
+  and the replicated mixers' bytes, in that order.
+- Two nodes: the same split in halves (the experts' placement collapses to `node_of * 2 / 4`).
+
+**7.3 Built.** `src/net.hpp` (`Mesh`: TCP full mesh, `allReduce`, `broadcast`, `gather`, `barrier`, per-call timing, one
+`exchange` primitive over non-blocking sockets so no message size deadlocks); `Qwen4Engine`'s cluster mode (9.4).
+`make test` 84 passed on the Mac and pi4 (`tests/test_net.cpp`: 2-4 ranks over loopback, both algorithms, spinning and
+blocking, odd sizes, 4 MB messages).
+
+Constraint: pi1 browns out under load on its shared charger; pi4 throttled on under-voltage with 4 cores of sdot, not with
+decode's 3 threads (see 9.4 for what happened in this step).
 
 ## Milestone 8: Qwen3-4B
 
@@ -811,8 +881,107 @@ What is new compared with LFM3 and Qwen3:
 - **Full model on one of four nodes** (*estimate*): unchanged from 9.3 except that the mixers' 12 products cost 90%
   of their floor, so ~25 ms for the experts + head + DeltaNet share plus mixers ~8-33 ms by how 9.4 splits them.
 
-**9.4 Four nodes.** The split above, on milestone 7's all-reduce. The check is logits equal to the one-node
-engine on the truncated model, then the full model's quality against the Mac reference.
+**9.4 Four nodes.** Qwen4Engine on milestone 7's all-reduce (`src/qwen4_engine.*`: `Qwen4Cluster`, `ExpertPlacement`, `follow()`;
+`src/net.*`; `tools/pim-qwen4-cluster.cpp`). Checked on the truncated model, 2026-12-09; the full model's quality against the
+Mac reference waits for the full model on the Pis.
+- ✅ **The split.** Node k of N (1, 2 or 4) holds, copied out of the mapped model file into its own memory (a page-cache
+  DONTNEED after loading; nothing else of the file stays resident but the embedding's mapped pages):
+  - experts: those with `node_of[layer][expert] * N / 4 == k` (`plans/placement.json`), the others never read;
+  - DeltaNet: key heads [4k, 4k+4) and value heads [8k, 8k+8): the matching rows of `in_proj_qkv`, `z`, `b`, `a`, columns of
+    `out_proj`, channels of the conv and the recurrent state; the out-projection's partial sum is all-reduced;
+  - attention: query heads [4k, 4k+4) (rows of `q_proj`, columns of `o_proj`) and the one KV head they use (heads 0..7 use
+    KV head 0, 8..15 KV head 1: nodes 0 and 1 hold head 0's cache, nodes 2 and 3 head 1's: no node holds the full 20 KB a
+    position, none projects the other head);
+  - shared expert: a quarter of its 512 intermediate width (rows of gate and up, columns of down); its partial output is
+    summed into the experts' one all-reduce;
+  - router, stream mixers, norms, embedding: whole on every node (the router's choice and the residual stream are the same
+    on every node because the all-reduce gives the same bits, so no node needs telling which experts to run);
+  - PLE: the table heads of the node's n-gram file (4 of 16 rows, 4 preads a token) and the matching columns of the key and
+    value projections; their 10240 partial outputs are all-reduced once;
+  - head: a quarter of the vocabulary (62080 rows); each node sends rank 0 its 64 best logits (512 B), the engine returns -inf for
+    the rest (greedy is exact, top-k/top-p sampling exact up to 64 candidates; `topK 0` gathers every logit, 250 KB a node).
+  Rank 0 takes tokens: before each decode it broadcasts a 16-byte command, the other ranks `follow()`. Slices of q4 matrices by
+  rows are contiguous byte ranges and by columns (blocks of 32 inside every row group) a copy per row group; only q4/q8 can
+  be cut by columns, which is all that needs it.
+- ✅ **Equality with the one-node engine.** `pim-qwen4-cluster --single --dump` writes the one-node logits of 41 positions (25
+  prompt tokens, 16 greedy tokens); `--compare` feeds the same tokens through the cluster and compares the whole logits
+  (`topK 0`). One-node reference on the Mac (t6 model, q4 n-gram files); max |logit difference| / mean KL / max KL / greedy
+  agreement:
+
+  | candidate | max diff | mean KL | max KL | argmax agrees |
+  |---|---|---|---|---|
+  | 4 local processes, loopback, reduce-scatter/all-gather | 0.995 | 0.0010 | 0.0181 | 40 / 41 |
+  | the same, direct all-reduce, blocking | 0.995 | 0.0010 | 0.0181 | 40 / 41 |
+  | 2 local processes | 0.984 | 0.0010 | 0.0179 | 39 / 41 |
+  | 2 Pis (pi2, pi3) against the Mac's file | 0.986 | 0.0015 | 0.0193 | 40 / 41 |
+  | **the one-node engine itself**, embedding scaled by 1 + 1e-6 .. 1e-5 per element | 0.996, 1.03 | 0.0020, 0.0016 | 0.0176, 0.0199 | 37 / 41 |
+
+  Not "KL ~0": a mean KL of 0.001 and logits up to 1.0 apart. The last row is the reason: perturbing the one-node
+  engine's input by one part in a million gives the same spread, so the t6 model amplifies float rounding (the sum order
+  of a split matvec is one; the 8-bit activations' rounding and the router's top-8 choice make it jump) that large, and
+  the cluster is inside that noise. It does not prove that no slice is off by a little, only that
+  nothing is off by more than that noise. The worst position (28: the one-node margin between its top two tokens is 0.27, the
+  cluster's 0.06) is where the top-1 flips. Free-running greedy of 64 tokens: the 4-node cluster's text agrees with the
+  one node's up to "... stored" (5 tokens), then picks another (the same text on the Mac and on the Pis); the 2-node Pi cluster's
+  first 12 tokens are the one node's. Near ties in a 6-layer model whose perplexity is ~31000, not a measure of the split.
+  The one-node path itself is unchanged by the refactor: the greedy hash of 64 tokens on the Mac is the same as the
+  committed engine's (a9dc73b25d6fedfb), 134 against 136 tok/s.
+- ✅ **Time, 4 Pis** (pi1 = rank 0, pi2..pi4 ranks 1..3, `pim-qwen4-cluster`, 4 threads, the model and the n-gram files on each node's SD
+  card, `drop_caches` before each run, `vcgencmd get_throttled` 0x0 on every node before and after every run, the 25-token
+  prompt and greedy decode):
+
+  | | ms/token | tok/s |
+  |---|---|---|
+  | **one node** (9.3b, pi2) | 50.0 | 20.0 |
+  | 2 nodes (pi2 + pi3), 256 tokens | 33.0 | 30.3 |
+  | **4 nodes**, blocking sockets, 256 tokens (3 runs) | 23.3, 23.8, 23.8 | 43.0, 42.1, 42.0 |
+  | 4 nodes, spinning, 128 tokens | 23.4 | 42.8 |
+  | 4 nodes, spinning, 256 tokens (5 runs, three of them with 200 ms stalls, below) | 24.3-25.6 | 39.0-41.2 |
+  | 4 nodes, 128 tokens: direct all-reduce / 3 threads / blocking | 24.1 / 25.8 / 24.9 | 41.6 / 38.8 / 40.1 |
+
+  Per part on rank 0 (ms/token), the first 4-node run (32 tokens, spinning; the other ranks are within 0.1-0.4 ms of it; in
+  the longer runs the mixers' elementwise part settled at 1.2-1.5 ms and rank 0's PLE wait at 0.2-0.5):
+
+  | part | ms | one node (9.3b) |
+  |---|---|---|
+  | head (a quarter of the vocabulary) | 5.88 | 23.3 |
+  | stream mixers, products + elementwise (13 mixers, replicated) | 3.24 + 2.27 | 3.0 + 0.9 (12 mixers) |
+  | DeltaNet, products + conv/state | 2.33 + 0.58 | 9.5 + 2.6 |
+  | experts, router + shared, attention | 1.95, 0.40, 0.36 | 5.9, 0.9 (with the router), 1.75 |
+  | PLE compute + n-gram wait, embedding and residuals | 0.13 + 0.17, 0.33 | 1.1 + 0.8 |
+  | **syncs, waiting** | **5.91** | |
+  | **token in the engine** | **23.54** (23.9 by the clock) | 50.1 |
+
+  Blocking, 256 tokens: the syncs cost 1.94 ms after the DeltaNet/attention out-projections, 2.66 after the experts and 1.21
+  for the PLE all-reduce and the logits gather (5.8 in all). The 13 all-reduces a token took 427 us on average (p50 348, p99
+  1290, max 1860 us) against 233 us in the benchmark's loop; the broadcast of rank 0's token 43 us.
+  - 2.1x over one node, not 4x: what does not shrink is the replicated mixers (4.7-5.5 ms, 20%) and the syncs (5.8 ms, a quarter
+    of the token). The parts that split (head, DeltaNet, experts) are at their share of the one-node time.
+  - The 7.2 arithmetic, from the one-node table, gives 17.0 ms of compute for this model (measured 16.8 with the mixers at 4.7) and
+    3.5 ms of syncs (measured 7.0 with the broadcast and gather): in the engine an all-reduce costs ~0.2 ms more than in the loop,
+    which is the wait for the slowest node (the busiest node's experts: 3.16 of 8 chosen, not 2) and rank 0's head start on the
+    others. That is why the 40-layer estimate in 7.2 uses 0.43 ms a sync. The experts' sync costs 2.7 ms against 1.9 for
+    the DeltaNet's, for the same 8 KB.
+- ✅ **Things that went wrong, plainly.**
+  - **pi1 dropped out of the cluster three times.** Twice it rebooted by itself (uptime of one minute afterwards, nothing in
+    its journal, the SSH session simply gone): during a `--topk 0` 256-token run (rank 0 gathering 750 KB a token), and once
+    again about six minutes after it came back. The third time it stopped answering ping and SSH at ~23:22 and had not
+    come back 10 minutes later: this report's last 4-node run was before that, and nothing further could be measured on four
+    nodes. No throttling flag was ever set on it (a reboot clears them, so that says little). Its supply is not fixed. After a
+    reboot its Kubernetes control plane (kube-apiserver, etcd) started again by itself; the one 4-node run measured
+    while that was starting took 95 ms a token with rank 0's own matvecs 10x slow, and is not counted. I did not stop those
+    services. pi2, pi3 and pi4 never rebooted and never throttled (0x0 throughout, 12 h up).
+  - **200 ms stalls with spinning sockets**, in the runs before pi1's first reboot: 2-3 tokens of every 256 had rank 0
+    wait 204-208 ms in the logits gather (nothing in `TCPTimeouts`: not a retransmission timeout), 2.6 ms a token on
+    average, so those runs were 25.5 ms, not 23.4. Blocking sockets had none in 5 runs. Cause not found; pi1's TCP counters from before
+    this work (953 timeouts and 248 SYN retransmits since boot, against 0-1 on the others) say its link or driver was not
+    healthy. The default is blocking. Spinning also had all-reduce hiccups of 10-25 ms that blocking did not.
+  - The Mac lost its route to the 192.168.2.x network for a few minutes (SSH timeouts to pi1, pi2 and pi3 at once, pi4 answering
+    pings in 30-40 ms): a hang of the tools run over SSH, nothing on pi2..pi4 rebooted.
+- Not done: the full 40-layer model on the Pis (it needs 3 GB of experts, the 2.9 GB table file and ~1 GB of the rest on each
+  node: `pim-convert` of the full model with the plan, 4 copies); the 3-node variant (16 key heads and 32 value heads do not
+  divide by 3); splitting the mixers (7.2 says no gain); checkpoints and chat in cluster mode; sampling with more than 64
+  candidates per node without `topK 0`; fp16 partial sums; a faster sync (the wait for the slowest node is half of it).
 
 **9.5 Speed, then serving.** The bench against the ~30–40 ms per-node floor, then the chat format and
 `pim-serve`.
