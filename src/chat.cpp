@@ -117,6 +117,20 @@ std::string toolResponse(const std::vector<std::string> &parts) {
     return out + "\n</tool_response>";
 }
 
+// Qwen4's render_reasoning for a value that is not a string or null: parts as text, anything else as JSON
+std::string renderReasoning(const Value &r) {
+    if (!r.isArray()) return json::dumpsPython(r);
+    std::string out;
+    for (const Value &item : r.asArray()) {
+        if (item.isString()) out += item.asString();
+        else if (item.isObject() && (!item.find("type") || item["type"].isNull() || typeOf(item) == "text")) {
+            const Value *text = item.find("text");
+            out += truthy(text) && text->isString() ? text->asString() : "";
+        } else out += json::dumpsPython(item);
+    }
+    return out;
+}
+
 ToolCall toolCallFromJson(const Value &call) {
     if (!call.isObject()) throw std::runtime_error("chat: a tool call must be an object");
     const Value &fn = call.find("function") ? call["function"] : call;
@@ -150,6 +164,13 @@ std::vector<ChatMessage> chatMessagesFromJson(const Value &messages) {
         ChatMessage msg;
         msg.role = m["role"].asString();
         const Value *content = m.find("content");
+        msg.fromJson = true;
+        if (content) msg.contentJson = *content;
+        for (const char *key : {"thinking", "reasoning", "reasoning_content"}) // as HF hands them to the template
+            if (const Value *r = m.find(key)) {
+                msg.reasoning = trim(r->isNull() ? "" : r->isString() ? r->asString() : renderReasoning(*r));
+                break;
+            }
         msg.contentIsString = !content || content->isString() || content->isNull();
         if (msg.role == "tool") {
             if (truthy(m.find("additional_tools"))) throw std::runtime_error("chat: additional_tools is not supported");
@@ -178,7 +199,9 @@ std::vector<ChatMessage> chatMessagesFromJson(const Value &messages) {
     return out;
 }
 
-std::string renderChat(const std::vector<ChatMessage> &all, const ChatOptions &options) {
+namespace {
+
+std::string renderLfm3(const std::vector<ChatMessage> &all, const ChatOptions &options) {
     std::string out = kBos, system;
     size_t first = 0;
     if (!all.empty() && all[0].role == "system") {
@@ -243,6 +266,141 @@ std::string renderChat(const std::vector<ChatMessage> &all, const ChatOptions &o
     if (options.addGenerationPrompt)
         out += options.enableThinking ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
     return out;
+}
+
+// ---- Qwen4 ----
+
+// The template's render_content
+std::string qwen4Content(const ChatMessage &m) {
+    if (!m.contentJson) return m.content;
+    const Value &c = *m.contentJson;
+    if (c.isString()) return c.asString();
+    if (c.isNull()) return "";
+    if (!c.isArray()) return json::dumpsPython(c);
+    std::string out;
+    for (const Value &item : c.asArray()) {
+        if (item.isString()) out += item.asString();
+        else if (item.isObject() && typeOf(item) == "text") {
+            const Value *text = item.find("text");
+            if (truthy(text)) out += text->isString() ? text->asString() : json::dumpsPython(*text);
+        } else if (item.isObject() && (typeOf(item) == "image" || typeOf(item) == "image_url" || typeOf(item) == "video" ||
+                       typeOf(item) == "video_url" || typeOf(item) == "audio" || typeOf(item) == "audio_url"))
+            throw std::runtime_error("chat: only text content is supported (" + m.role + " message)");
+        else throw std::runtime_error("chat: unexpected content part type " + (item.isObject() && item.find("type") ? json::dumpsPython(item["type"]) : std::string("None")));
+    }
+    return out;
+}
+
+std::string qwen4ToolsBlock(const std::vector<Value> &tools) {
+    std::string out = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n";
+    for (const Value &tool : tools) {
+        if (!tool.isObject()) throw std::runtime_error("chat: a tool must be an object");
+        const Value *fn = tool.find("function");
+        if (typeOf(tool) == "function" && fn) out += json::dumpsPython(tool);
+        else if (fn) out += json::dumpsPython(Value::object({{"type", Value::string("function")}, {"function", *fn}}));
+        else out += json::dumpsPython(Value::object({{"type", Value::string("function")}, {"function", tool}}));
+        out += "\n";
+    }
+    return out + "</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>";
+}
+
+// The template's reordering of tool results: a run of tool messages is sorted by the position of the call each answers
+// (in the last assistant turn), unless one has content other than text or an id that is not one of the calls.
+std::vector<const ChatMessage *> qwen4Order(const std::vector<ChatMessage> &all) {
+    std::vector<const ChatMessage *> out;
+    std::vector<std::pair<size_t, const ChatMessage *>> pending;
+    std::vector<std::string> callIds;
+    bool unresolved = false;
+    const auto flush = [&] {
+        if (!unresolved) std::stable_sort(pending.begin(), pending.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+        for (const auto &p : pending) out.push_back(p.second);
+        pending.clear();
+        unresolved = false;
+    };
+    for (const ChatMessage &m : all) {
+        if (m.role != "tool") {
+            flush();
+            if (m.role == "assistant") {
+                callIds.clear();
+                for (const ToolCall &call : m.toolCalls)
+                    if (!call.id.empty()) callIds.push_back(call.id);
+            }
+            out.push_back(&m);
+            continue;
+        }
+        if (m.contentJson) {
+            const Value &c = *m.contentJson;
+            if (c.isArray()) {
+                for (const Value &part : c.asArray())
+                    if (!part.isString() && !(part.isObject() && typeOf(part) == "text")) unresolved = true;
+            } else if (!c.isNull() && !c.isString()) unresolved = true;
+        }
+        size_t position = SIZE_MAX;
+        for (size_t i = 0; i < callIds.size() && !m.toolCallId.empty(); i++)
+            if (callIds[i] == m.toolCallId) {
+                position = i;
+                break;
+            }
+        if (position == SIZE_MAX) unresolved = true;
+        pending.push_back({position, &m});
+    }
+    flush();
+    return out;
+}
+
+std::string renderQwen4(const std::vector<ChatMessage> &input, const ChatOptions &options) {
+    const std::string &requested = options.reasoningEffort;
+    if (!requested.empty() && requested != "xhigh" && requested != "high" && requested != "low" && requested != "off")
+        throw std::runtime_error("chat: unexpected reasoning effort " + requested);
+    std::string effort;
+    if (options.enableThinking) {
+        if (requested == "off") throw std::runtime_error("chat: conflicting thinking settings: thinking on with reasoning effort off");
+        effort = requested.empty() ? "high" : requested;
+    } else {
+        if (!requested.empty() && requested != "off") throw std::runtime_error("chat: conflicting thinking settings: thinking off with reasoning effort " + requested);
+        effort = "off";
+    }
+    std::string out = "<|im_start|>system\nReasoning effort is set to " + effort + ".";
+    if (!options.tools.empty()) out += "\n\n" + qwen4ToolsBlock(options.tools);
+    out += "<|im_end|>\n";
+
+    const std::vector<const ChatMessage *> messages = qwen4Order(input);
+    size_t lastUser = 0;
+    bool anyUser = false;
+    if (!options.preserveThinking)
+        for (size_t i = 0; i < messages.size(); i++)
+            if (messages[i]->role == "user") lastUser = i, anyUser = true;
+    for (size_t i = 0; i < messages.size(); i++) {
+        const ChatMessage &m = *messages[i];
+        const std::string role = m.role == "developer" ? "system" : m.role;
+        if (role == "system" || role == "user") out += "<|im_start|>" + role + "\n" + qwen4Content(m) + "<|im_end|>\n";
+        else if (role == "assistant") {
+            std::string reasoning;
+            if (!options.preserveThinking && anyUser && i < lastUser) reasoning = "";
+            else if (m.fromJson) reasoning = m.reasoning.value_or("");
+            else if (m.thinking) reasoning = trim(*m.thinking);
+            out += "<|im_start|>assistant\n<think>";
+            if (effort == "off" && reasoning.empty()) out += "</think>";
+            else out += reasoning + "</think>";
+            out += trim(qwen4Content(m));
+            for (const ToolCall &call : m.toolCalls) {
+                out += "<tool_call>\n<function=" + call.name + ">\n";
+                if (call.arguments.isObject())
+                    for (const auto &[key, value] : call.arguments.asObject()) out += "<parameter=" + key + ">\n" + renderValue(value) + "\n</parameter>\n";
+                out += "</function>\n</tool_call>";
+            }
+            out += "<|im_end|>\n";
+        } else if (role == "tool") out += "<|im_start|>tool\n" + qwen4Content(m) + "\n<|im_end|>\n";
+        else throw std::runtime_error("chat: unexpected message role " + m.role);
+    }
+    if (options.addGenerationPrompt) out += std::string("<|im_start|>assistant\n<think>") + (effort == "off" ? "</think>" : "");
+    return out;
+}
+
+} // namespace
+
+std::string renderChat(const std::vector<ChatMessage> &messages, const ChatOptions &options) {
+    return options.format == ChatFormat::Qwen4 ? renderQwen4(messages, options) : renderLfm3(messages, options);
 }
 
 // ---- replies ----
@@ -561,7 +719,8 @@ std::vector<ToolCallStream::Event> ToolCallStream::finish() {
 bool isKnownChatTemplate(std::string_view chatTemplate) {
     uint64_t h = 0xcbf29ce484222325ull; // FNV-1a
     for (unsigned char c : chatTemplate) h = (h ^ c) * 0x100000001b3ull;
-    return h == 0x57456102e323105eull; // LFM3-1.7B's chat_template.jinja (12129 bytes)
+    return h == 0x57456102e323105eull    // LFM3-1.7B's chat_template.jinja (12129 bytes)
+        || h == 0x32c55d191c2e0f3ull; // Qwen4's, in tokenizer-compat/ (11897 bytes)
 }
 
 } // namespace pi

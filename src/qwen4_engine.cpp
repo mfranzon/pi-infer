@@ -2,6 +2,7 @@
 #include "engine_ops.hpp"
 #include "qwen4_kernels.hpp"
 #include "quant.hpp"
+#include "qwen4_slice.hpp"
 #include "resident_weights.hpp"
 
 #include <algorithm>
@@ -65,9 +66,6 @@ void l2normalize(float *x, size_t n) {
 // ---- slices of the model file, for a node of a cluster
 
 using Arena = std::vector<std::unique_ptr<uint8_t, void (*)(void *)>>;
-struct Range {
-    size_t begin, end;
-};
 
 uint8_t *allocate(Arena &arena, size_t bytes) {
     void *p = std::aligned_alloc(64, (std::max<size_t>(bytes, 1) + 63) / 64 * 64);
@@ -76,52 +74,14 @@ uint8_t *allocate(Arena &arena, size_t bytes) {
     return static_cast<uint8_t *>(p);
 }
 
-// The rows in `rows` (each a multiple of 4 rows; consecutive ranges end up one after the other) and the columns
-// [c0, c1) of `full`, copied into memory of the arena's. Columns of a quantized matrix are blocks of 32 inside every
-// row group, so only q4 and q8 (and f32) can be cut that way; every dtype can be cut by rows.
-Matrix cut(Arena &arena, const Matrix &full, const std::vector<Range> &rows, size_t c0, size_t c1) {
-    require(c0 <= c1 && c1 <= full.cols, "slice outside the matrix");
-    const bool whole = c0 == 0 && c1 == full.cols;
-    size_t newRows = 0;
-    for (const Range &r : rows) {
-        require(r.begin <= r.end && r.end <= full.rows, "slice outside the matrix");
-        newRows += r.end - r.begin;
-    }
-    Matrix m{nullptr, full.dtype, newRows, c1 - c0};
-    if (full.dtype == DType::F32) {
-        uint8_t *out = allocate(arena, newRows * (c1 - c0) * 4);
-        m.data = out;
-        for (const Range &r : rows)
-            for (size_t row = r.begin; row < r.end; row++, out += (c1 - c0) * 4)
-                std::memcpy(out, full.data + (row * full.cols + c0) * 4, (c1 - c0) * 4);
-        return m;
-    }
-    require(isQuantized(full.dtype), "cannot slice a " + std::string(dtypeName(full.dtype)) + " matrix");
-    require(whole || full.dtype == DType::Q4 || full.dtype == DType::Q8, "columns of a " + std::string(dtypeName(full.dtype)) + " matrix cannot be cut");
-    require(c0 % 32 == 0 && c1 % 32 == 0, "column slice not a multiple of 32");
-    const size_t group = rowGroupBytes(full.dtype, full.cols), newGroup = rowGroupBytes(full.dtype, c1 - c0);
-    uint8_t *out = allocate(arena, newRows / 4 * newGroup);
+// `slice` of `full`, copied into memory of the arena's.
+Matrix cut(Arena &arena, const Matrix &full, const TensorSlice &slice) {
+    Matrix m{nullptr, full.dtype, slice.rowCount(full.rows), slice.colCount(full.cols)};
+    require(full.dtype == DType::F32 || isQuantized(full.dtype), "cannot slice a " + std::string(dtypeName(full.dtype)) + " matrix");
+    uint8_t *out = allocate(arena, sliceBytes(full.dtype, full.rows, full.cols, slice));
     m.data = out;
-    const size_t qb = quantBlockBytes(full.dtype), blocks = full.cols / 32, nb = (c1 - c0) / 32, b0 = c0 / 32;
-    for (const Range &r : rows) {
-        require(r.begin % 4 == 0 && r.end % 4 == 0, "row slice not a multiple of 4");
-        for (size_t g = r.begin / 4; g < r.end / 4; g++, out += newGroup) {
-            const uint8_t *src = full.data + g * group;
-            if (whole) {
-                std::memcpy(out, src, group);
-            } else {
-                std::memcpy(out, src + b0 * qb, nb * qb);                                  // the blocks' quants
-                std::memcpy(out + nb * qb, src + blocks * qb + b0 * 8, nb * 8);            // their scales: 4 f16 each
-            }
-        }
-    }
+    sliceMatrix(full.dtype, full.data, full.rows, full.cols, slice, out);
     return m;
-}
-
-std::vector<float> cutVector(const std::vector<float> &v, size_t width, const std::vector<Range> &rows) {
-    std::vector<float> out;
-    for (const Range &r : rows) out.insert(out.end(), v.begin() + r.begin * width, v.begin() + r.end * width);
-    return out;
 }
 
 float softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); } // torch's threshold 20
@@ -151,21 +111,6 @@ void Qwen4Engine::lap(int part) {
     mark_ = now;
 }
 
-ExpertPlacement ExpertPlacement::load(const std::string &path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("qwen4 engine: cannot read placement " + path);
-    std::stringstream text;
-    text << in.rdbuf();
-    const json::Value v = json::parse(text.str());
-    ExpertPlacement p;
-    for (const json::Value &layer : v["node_of"].asArray()) {
-        std::vector<uint8_t> row;
-        for (const json::Value &e : layer.asArray()) row.push_back(uint8_t(e.asInt()));
-        p.nodeOf.push_back(std::move(row));
-    }
-    return p;
-}
-
 Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, bool resident)
     : Qwen4Engine(model, options, Qwen4Config::fromJson(model.config()), resident, nullptr) {}
 
@@ -187,11 +132,7 @@ Qwen4Engine::~Qwen4Engine() {
     }
 }
 
-bool Qwen4Engine::owns(int layer, int expert) const {
-    if (nodes_ == 1) return true;
-    const auto &p = cluster_.placement.nodeOf;
-    return int(p[size_t(layer)][size_t(expert)]) * nodes_ / 4 == rank_;
-}
+bool Qwen4Engine::owns(int layer, int expert) const { return nodes_ == 1 || cluster_.placement.owns(layer, expert, rank_, nodes_); }
 
 Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, Qwen4Config config, bool resident, Qwen4Cluster *cluster)
     : Engine(model, options, kvBytes(config)), config_(std::move(config)), arena_() {
@@ -208,11 +149,17 @@ Qwen4Engine::Qwen4Engine(const ModelFile &model, Options options, Qwen4Config co
 }
 
 void Qwen4Engine::load(const ModelFile &model, bool resident) {
-    const bool sliced = nodes_ > 1;
-    const size_t N = size_t(nodes_), r = size_t(rank_);
-    // The weights in memory of our own, but the embedding: a token reads one row of it. (A cluster node copies its
-    // slices out of the mapped file instead.)
-    if (resident && !sliced)
+    // A node's own file (pim-slice) holds its slices already; the whole model is cut here, copied out of the mapped file.
+    const std::string_view *nodeInfo = model.findFile("pim-node.json");
+    if (nodeInfo) {
+        const json::Value info = json::parse(std::string(*nodeInfo));
+        require(info["nodes"].asInt() == nodes_ && info["rank"].asInt() == rank_,
+            "this is the model file of node " + std::to_string(info["rank"].asInt()) + " of " + std::to_string(info["nodes"].asInt()) +
+                ", not of node " + std::to_string(rank_) + " of " + std::to_string(nodes_));
+    }
+    const bool cutHere = nodes_ > 1 && !nodeInfo;
+    // The weights in memory of our own, but the embedding: a token reads one row of it.
+    if ((resident || nodeInfo) && !cutHere)
         resident_ = std::make_unique<ResidentWeights>(model, [](const TensorInfo &t) { return t.name.find("embed_tokens") == std::string::npos; });
     const ResidentWeights *res = resident_.get();
     const Qwen4Config &c = config_;
@@ -224,43 +171,38 @@ void Qwen4Engine::load(const ModelFile &model, bool resident) {
             c.linearValueDim % 4 == 0 && c.linearKeyDim % 4 == 0 && c.sharedIntermediate % 32 == 0,
         "unsupported dimensions");
     require(c.hcCount <= 16, "hc_count above 16");
-    require(size_t(c.linearKeyHeads) % N == 0 && size_t(c.linearValueHeads) % N == 0 && size_t(c.numHeads) % N == 0 &&
-            size_t(c.sharedIntermediate) % (32 * N) == 0 && size_t(c.vocabSize) % (4 * N) == 0 && size_t(c.pleEmbedDim) % (32 * N) == 0,
-        "the model's heads and widths do not split over " + std::to_string(N) + " nodes");
 
+    const Qwen4Slicer slicer(c, rank_, nodes_);
     Dims &m = dm_;
-    m.nkL = size_t(c.linearKeyHeads) / N, m.nvL = size_t(c.linearValueHeads) / N;
-    m.keyDimL = m.nkL * c.linearKeyDim, m.valueDimL = m.nvL * c.linearValueDim, m.channelsL = 2 * m.keyDimL + m.valueDimL;
-    m.headsL = size_t(c.numHeads) / N, m.headBegin = r * m.headsL;
-    const size_t group = size_t(c.numHeads) / size_t(c.numKvHeads);
-    m.kvBegin = m.headBegin / group, m.kvLocal = (m.headBegin + m.headsL - 1) / group + 1 - m.kvBegin;
-    m.kvDimL = m.kvLocal * hd, m.qDimL = m.headsL * hd;
-    m.sharedL = size_t(c.sharedIntermediate) / N, m.sharedBegin = r * m.sharedL;
-    m.vocabL = size_t(c.vocabSize) / N, m.vocabBegin = r * m.vocabL;
-    m.pleCols = size_t(c.pleEmbedDim) / N;
-    if (c.pleLayer >= 0) {
-        const size_t heads = loadNGramTable(model, c).hash.heads();
-        require(heads % N == 0, "the n-gram table's heads do not split over the nodes");
-        m.pleHeadBegin = r * heads / N, m.pleHeadEnd = (r + 1) * heads / N;
-    }
+    m = slicer.dims();
 
-    // A quantized matrix: whole, or (a cluster node) the given rows and columns copied out of the model file.
-    const auto matrix = [&](const std::string &name, size_t rows, size_t cols, std::vector<Range> rr = {}, size_t c0 = 0, size_t c1 = SIZE_MAX) {
-        if (!sliced) return quantized(res, model, name, rows, cols);
+    // A quantized matrix: whole, or this node's slice of it (found in its own file, or cut out of the whole model's).
+    const auto matrix = [&](const std::string &name, size_t rows, size_t cols) {
+        const TensorSlice slice = slicer.of(name);
+        if (!cutHere) return quantized(res, model, name, slice.rowCount(rows), slice.colCount(cols));
         Matrix full = loadMatrix(model, name, rows, cols);
         require(isQuantized(full.dtype), name + " is " + dtypeName(full.dtype) + ": convert the model with --dtype q4");
-        if (rr.empty()) rr = {{0, rows}};
-        return cut(arena_, full, rr, c0, c1 == SIZE_MAX ? cols : c1);
+        return cut(arena_, full, slice);
     };
     const auto f32matrix = [&](const std::string &name, size_t rows, size_t cols) {
-        if (!sliced) return f32Matrix(res, model, name, rows, cols);
+        if (!cutHere) return f32Matrix(res, model, name, rows, cols);
         Matrix full = loadMatrix(model, name, rows, cols);
         require(full.dtype == DType::F32, name + " is " + dtypeName(full.dtype) + ", expected f32");
-        return cut(arena_, full, {{0, rows}}, 0, cols);
+        return cut(arena_, full, TensorSlice{});
+    };
+    // A vector of n values, or this node's rows of it.
+    const auto vector = [&](const std::string &name, size_t n) {
+        const TensorSlice slice = slicer.of(name);
+        const size_t width = slice.viewCols ? slice.viewCols : 1, mine = slice.rowCount(n / width) * width;
+        if (!cutHere || slice.whole()) return loadVector(model, name, nodeInfo ? mine : n);
+        const std::vector<float> full = loadVector(model, name, n);
+        std::vector<float> out(mine);
+        sliceMatrix(DType::F32, reinterpret_cast<const uint8_t *>(full.data()), n / width, width, slice, reinterpret_cast<uint8_t *>(out.data()));
+        return out;
     };
 
     embed_ = quantized(res, model, kPrefix + "embed_tokens.weight", c.vocabSize, d);
-    head_ = matrix("lm_head.weight", c.vocabSize, d, {{m.vocabBegin, m.vocabBegin + m.vocabL}});
+    head_ = matrix("lm_head.weight", c.vocabSize, d);
     invFreq_ = invFrequencies(c.ropeTheta, c.rotaryDim / 2, c.rotaryDim);
 
     const auto loadMixer = [&](const std::string &p, bool inject) {
@@ -282,38 +224,34 @@ void Qwen4Engine::load(const ModelFile &model, bool resident) {
         l.mlpMix = loadMixer(p + "mlp_hyper_connection.", true);
         if (l.full) {
             const std::string a = p + "self_attn.";
-            l.attn.q = matrix(a + "q_proj.weight", size_t(c.numHeads) * hd * 2, d, {{m.headBegin * 2 * hd, (m.headBegin + m.headsL) * 2 * hd}});
-            l.attn.k = matrix(a + "k_proj.weight", kvDim, d, {{m.kvBegin * hd, (m.kvBegin + m.kvLocal) * hd}});
-            l.attn.v = matrix(a + "v_proj.weight", kvDim, d, {{m.kvBegin * hd, (m.kvBegin + m.kvLocal) * hd}});
-            l.attn.o = matrix(a + "o_proj.weight", d, qDim, {}, m.headBegin * hd, (m.headBegin + m.headsL) * hd);
+            l.attn.q = matrix(a + "q_proj.weight", size_t(c.numHeads) * hd * 2, d);
+            l.attn.k = matrix(a + "k_proj.weight", kvDim, d);
+            l.attn.v = matrix(a + "v_proj.weight", kvDim, d);
+            l.attn.o = matrix(a + "o_proj.weight", d, qDim);
             l.attn.qNorm = offsetNorm(model, a + "q_norm.weight", hd);
             l.attn.kNorm = offsetNorm(model, a + "k_norm.weight", hd);
             l.attn.keys.reset(new uint16_t[slots * m.kvDimL]); // pages are only touched as positions are written
             l.attn.values.reset(new uint16_t[slots * m.kvDimL]);
         } else {
             const std::string a = p + "linear_attn.";
-            // this node's channels: its key heads' q and k, then its value heads' v
-            const size_t k0 = r * m.keyDimL, v0 = r * m.valueDimL;
-            const std::vector<Range> qkv = {{k0, k0 + m.keyDimL}, {keyDim + k0, keyDim + k0 + m.keyDimL}, {2 * keyDim + v0, 2 * keyDim + v0 + m.valueDimL}};
-            l.delta.qkv = matrix(a + "in_proj_qkv.weight", channels, d, qkv);
-            l.delta.z = matrix(a + "in_proj_z.weight", valueDim, d, {{v0, v0 + m.valueDimL}});
-            l.delta.b = matrix(a + "in_proj_b.weight", c.linearValueHeads, d, {{r * m.nvL, (r + 1) * m.nvL}});
-            l.delta.a = matrix(a + "in_proj_a.weight", c.linearValueHeads, d, {{r * m.nvL, (r + 1) * m.nvL}});
-            l.delta.out = matrix(a + "out_proj.weight", d, valueDim, {}, v0, v0 + m.valueDimL);
-            l.delta.conv = cutVector(loadVector(model, a + "conv1d.weight", channels * c.linearConvKernel), size_t(c.linearConvKernel), qkv);
-            l.delta.aLog = cutVector(loadVector(model, a + "A_log", c.linearValueHeads), 1, {{r * m.nvL, (r + 1) * m.nvL}});
-            l.delta.dtBias = cutVector(loadVector(model, a + "dt_bias", c.linearValueHeads), 1, {{r * m.nvL, (r + 1) * m.nvL}});
+            l.delta.qkv = matrix(a + "in_proj_qkv.weight", channels, d);
+            l.delta.z = matrix(a + "in_proj_z.weight", valueDim, d);
+            l.delta.b = matrix(a + "in_proj_b.weight", c.linearValueHeads, d);
+            l.delta.a = matrix(a + "in_proj_a.weight", c.linearValueHeads, d);
+            l.delta.out = matrix(a + "out_proj.weight", d, valueDim);
+            l.delta.conv = vector(a + "conv1d.weight", channels * c.linearConvKernel);
+            l.delta.aLog = vector(a + "A_log", c.linearValueHeads);
+            l.delta.dtBias = vector(a + "dt_bias", c.linearValueHeads);
             l.delta.norm = loadVector(model, a + "norm.weight", c.linearValueDim); // plain w, not 1 + w
         }
         const std::string mp = p + "mlp.";
-        const std::vector<Range> shared = {{m.sharedBegin, m.sharedBegin + m.sharedL}};
         l.moe.router = matrix(mp + "gate.weight", E, d);
-        l.moe.sharedGate = matrix(mp + "shared_expert.gate_proj.weight", c.sharedIntermediate, d, shared);
-        l.moe.sharedUp = matrix(mp + "shared_expert.up_proj.weight", c.sharedIntermediate, d, shared);
-        l.moe.sharedDown = matrix(mp + "shared_expert.down_proj.weight", d, c.sharedIntermediate, {}, m.sharedBegin, m.sharedBegin + m.sharedL);
+        l.moe.sharedGate = matrix(mp + "shared_expert.gate_proj.weight", c.sharedIntermediate, d);
+        l.moe.sharedUp = matrix(mp + "shared_expert.up_proj.weight", c.sharedIntermediate, d);
+        l.moe.sharedDown = matrix(mp + "shared_expert.down_proj.weight", d, c.sharedIntermediate);
         l.moe.sharedExpertGate = f32matrix(mp + "shared_expert_gate.weight", 1, d);
         const TensorInfo *fused = model.find(mp + "experts.gate_up_proj");
-        const auto copyOf = [&](const Matrix &whole) { return cut(arena_, whole, {{0, whole.rows}}, 0, whole.cols); };
+        const auto copyOf = [&](const Matrix &whole) { return cut(arena_, whole, TensorSlice{}); };
         for (size_t e = 0; e < size_t(E); e++) {
             const bool mine = owns(i, int(e));
             if (!mine) { // another node's expert
@@ -329,8 +267,8 @@ void Qwen4Engine::load(const ModelFile &model, bool resident) {
                 const uint8_t *gData = res ? res->rebase(model.data(g)) : model.data(g), *dData = res ? res->rebase(model.data(dn)) : model.data(dn);
                 Matrix gu{gData + e * tensorBytes(g.dtype, {2 * ff, d}), g.dtype, 2 * ff, d};
                 Matrix dw{dData + e * tensorBytes(dn.dtype, {d, ff}), dn.dtype, d, ff};
-                l.moe.gateUp.push_back(sliced ? copyOf(gu) : gu);
-                l.moe.down.push_back(sliced ? copyOf(dw) : dw);
+                l.moe.gateUp.push_back(cutHere ? copyOf(gu) : gu);
+                l.moe.down.push_back(cutHere ? copyOf(dw) : dw);
             } else { // pim-convert --experts-plan: a tensor per expert, each in its own dtype
                 const std::string n = mp + "experts." + std::to_string(e) + ".";
                 l.moe.gateUp.push_back(matrix(n + "gate_up_proj", 2 * ff, d));
@@ -343,8 +281,8 @@ void Qwen4Engine::load(const ModelFile &model, bool resident) {
     if (c.pleLayer >= 0) {
         const std::string p = qwen4PlePrefix(c);
         ple_.table = loadNGramTable(model, c);
-        ple_.key = matrix(p + "key_proj.weight", hcd, c.pleEmbedDim, {}, r * m.pleCols, (r + 1) * m.pleCols);
-        ple_.value = matrix(p + "value_proj.weight", d, c.pleEmbedDim, {}, r * m.pleCols, (r + 1) * m.pleCols);
+        ple_.key = matrix(p + "key_proj.weight", hcd, c.pleEmbedDim);
+        ple_.value = matrix(p + "value_proj.weight", d, c.pleEmbedDim);
         ple_.normKey = offsetNorm(model, p + "norm_key.weight", hcd);
         ple_.normQuery = offsetNorm(model, p + "norm_query.weight", hcd);
         ple_.normConv = offsetNorm(model, p + "norm_conv.weight", hcd);
@@ -355,7 +293,7 @@ void Qwen4Engine::load(const ModelFile &model, bool resident) {
 
     x_.resize(d), out_.resize(d), h_.resize(hcd), hn_.resize(hcd), low_.resize(size_t(c.hcLowRank)), weights_.resize(hcd);
     logits_.resize(m.vocabL);
-    if (sliced && mesh_->rank() == 0) fullLogits_.resize(size_t(c.vocabSize));
+    if (nodes_ > 1 && mesh_->rank() == 0) fullLogits_.resize(size_t(c.vocabSize));
     raw_.resize(m.channelsL), qkv_.resize(m.channelsL), zv_.resize(m.valueDimL), bv_.resize(m.nvL), av_.resize(m.nvL), o_.resize(m.valueDimL);
     gates_.resize(m.qDimL), qg_.resize(m.qDimL * 2), kv_k_.resize(m.kvDimL), kv_v_.resize(m.kvDimL), attended_.resize(m.qDimL);
     scores_.resize(m.headsL * slots);
@@ -366,7 +304,7 @@ void Qwen4Engine::load(const ModelFile &model, bool resident) {
     acts_.resize(k + 1);
     resetLocal();
 
-    if (sliced) {
+    if (cutHere) {
         // The slices are copies: let the page cache forget the file (the kernel would evict it, but we need the RAM).
 #ifdef __linux__
         for (const TensorInfo &t : model.tensors()) {
@@ -402,9 +340,9 @@ void Qwen4Engine::useNGramFiles(const std::vector<std::string> &paths) {
 }
 
 namespace {
-enum Op : int32_t { kDecode = 0, kReset = 1, kStop = 2, kProfile = 3 };
+enum Op : int32_t { kDecode = 0, kReset = 1, kStop = 2, kProfile = 3, kCheckpoint = 4, kRestore = 5 };
 struct Command {
-    int32_t op, token, computeLogits, pad;
+    int32_t op, token, computeLogits, candidates; // token: a restore's position; candidates: the head's gather, as Qwen4Cluster::topK
 };
 } // namespace
 
@@ -450,7 +388,15 @@ void Qwen4Engine::follow() {
             mesh_->resetStats();
             mesh_->sample(true);
         }
-        else if (cmd.op == kDecode) step(cmd.token, cmd.computeLogits != 0);
+        else if (cmd.op == kDecode) {
+            cluster_.topK = cmd.candidates;
+            step(cmd.token, cmd.computeLogits != 0);
+        }
+        else if (cmd.op == kCheckpoint) followerCheckpoint_ = localCheckpoint();
+        else if (cmd.op == kRestore) {
+            require(followerCheckpoint_.position == cmd.token, "restore of a checkpoint this node does not hold");
+            restoreLocal(followerCheckpoint_);
+        }
         else throw std::runtime_error("qwen4 engine: unknown command from rank 0");
     }
 }
@@ -477,8 +423,7 @@ void Qwen4Engine::resetLocal() {
 // The f32 state of the DeltaNet layers and the PLE conv in `conv`, layer by layer (conv window, then recurrent
 // state), then the PLE window and its two history tokens; the f16 caches are not copied: no slot before the
 // checkpoint's position is ever overwritten.
-Engine::Checkpoint Qwen4Engine::checkpoint() const {
-    require(nodes_ == 1, "checkpoints are single-node only");
+Engine::Checkpoint Qwen4Engine::localCheckpoint() const {
     Checkpoint cp;
     cp.position = position_;
     for (const Layer &l : layers_)
@@ -488,8 +433,7 @@ Engine::Checkpoint Qwen4Engine::checkpoint() const {
     return cp;
 }
 
-void Qwen4Engine::restore(const Checkpoint &cp) {
-    require(nodes_ == 1, "checkpoints are single-node only");
+void Qwen4Engine::restoreLocal(const Checkpoint &cp) {
     require(cp.position >= 0 && cp.position <= position_, "checkpoint is ahead of the sequence");
     size_t at = 0;
     for (Layer &l : layers_)
@@ -497,6 +441,27 @@ void Qwen4Engine::restore(const Checkpoint &cp) {
     ple_.convState = cp.conv[at++];
     ple_.history = {int64_t(cp.conv[at][0]), int64_t(cp.conv[at][1])};
     position_ = cp.position;
+}
+
+// In a cluster each node keeps the state of its own slice: rank 0 tells the others to take or restore theirs (one
+// checkpoint at a time, the last taken; a restore names its position), and returns its own.
+Engine::Checkpoint Qwen4Engine::checkpoint() const {
+    require(!mesh_ || rank_ == 0, "only rank 0 takes checkpoints");
+    if (mesh_ && !stopped_) {
+        Command cmd{kCheckpoint, 0, 0, 0};
+        mesh_->broadcast(&cmd, sizeof cmd);
+    }
+    return localCheckpoint();
+}
+
+void Qwen4Engine::restore(const Checkpoint &cp) {
+    require(!mesh_ || rank_ == 0, "only rank 0 restores checkpoints");
+    require(cp.position >= 0 && cp.position <= position_, "checkpoint is ahead of the sequence");
+    if (mesh_ && !stopped_) {
+        Command cmd{kRestore, cp.position, 0, 0};
+        mesh_->broadcast(&cmd, sizeof cmd);
+    }
+    restoreLocal(cp);
 }
 
 size_t Qwen4Engine::kvBytesPerPosition() const { return kvBytes(config_); }
@@ -764,7 +729,7 @@ void Qwen4Engine::ple(float *h) {
 std::span<const float> Qwen4Engine::decodeOne(int32_t token, bool computeLogits) {
     require(!mesh_ || rank_ == 0, "only rank 0 feeds tokens; the other nodes call follow()");
     if (mesh_) {
-        Command cmd{kDecode, token, computeLogits ? 1 : 0, 0};
+        Command cmd{kDecode, token, computeLogits ? 1 : 0, cluster_.topK};
         mesh_->broadcast(&cmd, sizeof cmd);
     }
     return step(token, computeLogits);

@@ -1,8 +1,11 @@
 #include "chat.hpp"
+#include "model_file.hpp"
+#include "tokenizer.hpp"
 #include "test.hpp"
 
 #include <algorithm>
 #include <fstream>
+#include <optional>
 #include <sstream>
 
 using namespace pi;
@@ -126,4 +129,39 @@ TEST(chat_parse_reply) {
     CHECK(r.thinking == "still going" && r.content.empty());
     r = parseAssistantReply("No tags.");
     CHECK(!r.thinking && r.content == "No tags.");
+}
+
+// Qwen4's template against HF apply_chat_template (tests/data/qwen4-chat.json, tools/gen-qwen4-chat-fixtures.py): the
+// text, the token ids (when the tokenizer is at hand: any Qwen4 .pim) and the conversations HF refuses.
+TEST(chat_qwen4_matches_hf) {
+    const json::Value fixtures = readJson("tests/data/qwen4-chat.json");
+    std::optional<Tokenizer> tokenizer;
+    if (std::ifstream("models/qwen4-t6-mixA.pim")) tokenizer = Tokenizer::fromJsonText(ModelFile("models/qwen4-t6-mixA.pim").file("tokenizer.json"));
+    size_t cases = 0, errors = 0, ids = 0;
+    for (const json::Value &c : fixtures["cases"].asArray()) {
+        ChatOptions options = qwen4ChatOptions();
+        const json::Value &o = c["options"];
+        if (const json::Value *v = o.find("add_generation_prompt")) options.addGenerationPrompt = v->asBool();
+        if (const json::Value *v = o.find("enable_thinking")) options.enableThinking = v->asBool();
+        if (const json::Value *v = o.find("preserve_thinking")) options.preserveThinking = v->asBool();
+        if (const json::Value *v = o.find("reasoning_effort")) options.reasoningEffort = v->asString();
+        if (const json::Value *t = c.find("tools")) options.tools = t->asArray();
+        if (c.find("error")) {
+            CHECK_THROWS(renderChat(chatMessagesFromJson(c["messages"]), options));
+            errors++;
+            continue;
+        }
+        const std::string got = renderChat(chatMessagesFromJson(c["messages"]), options);
+        if (got != c["text"].asString()) std::fprintf(stderr, "case %zu:\n  got  %s\n  want %s\n", cases, got.c_str(), c["text"].asString().c_str());
+        CHECK(got == c["text"].asString());
+        if (tokenizer) {
+            std::vector<int32_t> want;
+            for (const json::Value &id : c["ids"].asArray()) want.push_back(int32_t(id.asInt()));
+            CHECK(tokenizer->encode(got) == want);
+            ids++;
+        }
+        cases++;
+    }
+    std::printf("  %zu qwen4 conversations, %zu refused, %zu with ids\n", cases, errors, ids);
+    CHECK(cases + errors == 266);
 }

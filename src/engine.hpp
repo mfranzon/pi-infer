@@ -62,6 +62,10 @@ public:
     virtual Checkpoint checkpoint() const = 0;
     virtual void restore(const Checkpoint &checkpoint) = 0;
 
+    // A model spread over nodes (Qwen4Engine on a cluster) returns only each node's best `n` logits to the caller
+    // (the rest -inf; 0: all). The sampling code says how many it needs (Sampler::logitsNeeded); one node ignores it.
+    virtual void setLogitCandidates(int n) { (void)n; }
+
     // KV cache bytes per position (the part that grows with the context).
     virtual size_t kvBytesPerPosition() const = 0;
 

@@ -1,4 +1,4 @@
-// pim-serve <model.pim> [--host ADDRESS] [--port N] [--api-key KEY] [--think-inline] [generation flags]
+// pim-serve <model.pim> [--host ADDRESS] [--port N] [--api-key KEY] [--think-inline] [generation flags] [cluster flags]
 //
 // An OpenAI-compatible chat API over the fast engine (src/openai_api.hpp for what it reads and writes):
 //   GET  /v1/models              the one model, named after its file, with its context (max_model_len)
@@ -11,6 +11,10 @@
 // requests carry "Authorization: Bearer KEY". Thinking goes to reasoning_content; --think-inline puts it
 // in content as <think>...</think> instead, for clients that expect that. Sampling defaults to the model's
 // generation_config.json; requests and the generation flags (as pim-run's, src/cli.hpp) override it.
+//
+// Qwen4-35B-A3B on several nodes: the cluster flags of src/cli.hpp (--peers, --rank, --ngram, --placement) on every node with
+// the same command line apart from --rank, the model path holding %d for each node's own file (pim-slice). Rank 0 serves; the
+// others follow it until it exits.
 
 #include "chat_session.hpp"
 #include "cli.hpp"
@@ -56,6 +60,7 @@ struct Server {
     Engine &engine;
     ChatSession &session;
     SamplingParams defaults;
+    ChatOptions chatDefaults; // the model's template: Qwen4's format and its preserve_thinking
     uint64_t requests = 0;
     std::mt19937_64 seeds{std::random_device{}()};
 
@@ -112,6 +117,8 @@ struct Server {
             c.send(jsonResponse(400, openai::error(e.what(), "invalid_request_error")));
             return;
         }
+        request.options.format = chatDefaults.format;
+        request.options.preserveThinking = request.options.preserveThinking || chatDefaults.preserveThinking;
         const std::string id = "chatcmpl-" + std::to_string(++requests);
         const int64_t created = int64_t(std::time(nullptr));
         const SamplingParams sampling = openai::samplingFor(request, defaults, seeds());
@@ -206,6 +213,7 @@ int main(int argc, char **argv) {
     int port = 9990;
     bool thinkInline = false;
     GenerationFlags flags;
+    ClusterFlags cluster;
     try {
         for (int i = 1; i < argc; i++) {
             const std::string arg = argv[i];
@@ -213,26 +221,31 @@ int main(int argc, char **argv) {
             else if (arg == "--port" && i + 1 < argc) port = std::stoi(argv[++i]);
             else if (arg == "--api-key" && i + 1 < argc) apiKey = argv[++i];
             else if (arg == "--think-inline") thinkInline = true;
-            else if (flags.parse(argc, argv, i)) continue;
+            else if (flags.parse(argc, argv, i) || cluster.parse(argc, argv, i)) continue;
             else if (modelPath.empty()) modelPath = arg;
             else throw std::runtime_error("unexpected argument: " + arg);
         }
         if (modelPath.empty()) {
-            std::fprintf(stderr, "usage: pim-serve <model.pim> [--host ADDRESS] [--port N] [--api-key KEY] [--think-inline] %s\n",
-                GenerationFlags::kUsage);
+            std::fprintf(stderr, "usage: pim-serve <model.pim> [--host ADDRESS] [--port N] [--api-key KEY] [--think-inline] %s %s\n",
+                GenerationFlags::kUsage, ClusterFlags::kUsage);
             return 2;
         }
         std::signal(SIGPIPE, SIG_IGN);
-        const ModelFile model(modelPath);
+        const ModelFile model(cluster.modelPath(modelPath));
         const Tokenizer tok = Tokenizer::fromJsonText(model.file("tokenizer.json"));
         const std::string_view *chatTemplate = model.findFile("chat_template.jinja");
         if (!chatTemplate || !isKnownChatTemplate(*chatTemplate))
             std::fprintf(stderr, "warning: the model's chat template is not the one src/chat.hpp implements\n");
         const json::Value generation = generationConfig(model);
-        const std::unique_ptr<Engine> engine = createEngine(model, flags.engine);
+        EngineSetup setup = createEngineSetup(model, flags.engine, cluster);
+        if (setup.follower()) {
+            setup.follow();
+            return 0;
+        }
+        const std::unique_ptr<Engine> &engine = setup.engine;
         ChatSession session(*engine, tok, eosTokens(generation));
         Server server{std::filesystem::path(modelPath).filename().string(), apiKey, thinkInline, *engine, session,
-            flags.sampling(generation)};
+            flags.sampling(generation), chatOptionsFor(model)};
         http::Server listener(host, port);
         std::printf("%s serving %s on http://%s:%d/v1 (context %d, %s)\n", now().c_str(), server.modelId.c_str(),
             host.c_str(), listener.port(), engine->maxContext(), describe(server.defaults).c_str());

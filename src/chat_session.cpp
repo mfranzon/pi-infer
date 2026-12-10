@@ -65,6 +65,7 @@ AssistantReply ChatSession::reply(const std::vector<ChatMessage> &messages, cons
     }
     s.reusedTokens = sequence_.size();
 
+    engine_.setLogitCandidates(sampler.logitsNeeded(format != nullptr)); // a cluster's head sends only what the draw needs
     auto start = Clock::now();
     // the logits past the tokenizer's ids (the embedding's padding rows) are never sampled
     const size_t vocab = std::min(size_t(engine_.vocabSize()), tokenizer_.vocabSize());

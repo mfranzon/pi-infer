@@ -1,9 +1,12 @@
 #include "sampler.hpp"
 #include "test.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <map>
+#include <numeric>
+#include <random>
 #include <sstream>
 
 using namespace pi;
@@ -133,4 +136,33 @@ TEST(sampler_allowed) {
     const std::vector<int32_t> ban2 = {2};
     CHECK(top1.sample(logits, {}, ban2, even) == 0);
     CHECK_THROWS(top1.sample(logits, {}, ban2, [](int32_t t) { return t == 2; }));
+}
+
+// A cluster's head sends rank 0 only each node's best 64 logits (the rest -inf), when Sampler::logitsNeeded says that
+// is enough: the draws are then the same as from all the logits, for greedy and top-k sampling, with banned tokens.
+TEST(sampler_truncated_logits_are_exact) {
+    std::mt19937 rng(11);
+    std::normal_distribution<float> normal(0.0f, 3.0f);
+    const size_t vocab = 4000, nodes = 4, slice = vocab / nodes;
+    for (int trial = 0; trial < 200; trial++) {
+        std::vector<float> full(vocab);
+        for (float &v : full) v = normal(rng);
+        std::vector<float> cut(vocab, -INFINITY);
+        for (size_t n = 0; n < nodes; n++) {
+            std::vector<size_t> ids(slice);
+            std::iota(ids.begin(), ids.end(), n * slice);
+            std::partial_sort(ids.begin(), ids.begin() + 64, ids.end(), [&](size_t a, size_t b) { return full[a] > full[b]; });
+            for (size_t i = 0; i < 64; i++) cut[ids[i]] = full[ids[i]];
+        }
+        const int32_t banned[] = {int32_t(std::max_element(full.begin(), full.end()) - full.begin())};
+        for (const SamplingParams &p : {params(0.0f, 0, 1.0f, 1.0f, 1), params(1.0f, 20, 0.95f, 1.0f, 5), params(0.7f, 60, 1.0f, 1.0f, 9)}) {
+            Sampler a(p), b(p);
+            CHECK(a.logitsNeeded() == 64);
+            CHECK(a.sample(full, {}, banned) == b.sample(cut, {}, banned));
+        }
+    }
+    CHECK(Sampler(params(1.0f, 0, 0.95f, 1.0f, 1)).logitsNeeded() == 0); // top-p alone: the whole tail counts
+    CHECK(Sampler(params(1.0f, 20, 1.0f, 1.1f, 1)).logitsNeeded() == 0); // a repetition penalty can lift any token
+    CHECK(Sampler(params(1.0f, 20, 1.0f, 1.0f, 1)).logitsNeeded(true) == 0); // a grammar chooses among all
+    CHECK(Sampler(params(1.0f, 100, 1.0f, 1.0f, 1)).logitsNeeded() == 0);
 }

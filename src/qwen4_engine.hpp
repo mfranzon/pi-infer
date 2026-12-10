@@ -4,7 +4,9 @@
 #include "net.hpp"
 #include "ngram_file.hpp"
 #include "qwen4.hpp"
+#include "qwen4_slice.hpp"
 #include "resident_weights.hpp"
+#include "sampler.hpp"
 
 #include <array>
 #include <chrono>
@@ -36,13 +38,6 @@
 // the low-bit formats have no matmul kernel yet).
 namespace pi {
 
-// Which node holds which routed expert: node_of[layer][expert] in 0..3 (plans/placement.json); for fewer nodes the
-// owner is node_of * nodes / 4.
-struct ExpertPlacement {
-    std::vector<std::vector<uint8_t>> nodeOf;
-    static ExpertPlacement load(const std::string &path);
-};
-
 struct Qwen4Cluster {
     Mesh *mesh = nullptr; // the cluster; rank 0 is the front node
     ExpertPlacement placement;
@@ -56,8 +51,9 @@ public:
     // resident: read the weights (but the embedding) into memory of the engine's own, past the page cache
     // (src/resident_weights.hpp); false uses the mapped file as it is.
     Qwen4Engine(const ModelFile &model, Options options, bool resident = true);
-    // One node of a cluster: loads only its slices of the weights (copied from the mapped file into memory of its
-    // own). cluster.mesh->size() must be 1, 2 or 4.
+    // One node of a cluster: `model` is either the whole model (the node copies its slices out of the mapped file into
+    // memory of its own) or this node's own file made by pim-slice (read into memory as it is, past the page cache).
+    // cluster.mesh->size() must be 1, 2 or 4.
     Qwen4Engine(const ModelFile &model, Options options, Qwen4Cluster cluster);
     explicit Qwen4Engine(const ModelFile &model) : Qwen4Engine(model, Options{}) {}
     ~Qwen4Engine() override;
@@ -71,7 +67,8 @@ public:
     void useNGramFiles(const std::vector<std::string> &paths);
 
     // Cluster: ranks above 0 call follow() and serve rank 0's decode and reset calls until it calls shutdown().
-    // Rank 0 uses the Engine interface (decode / prefill / reset); checkpoints are single-node only.
+    // Rank 0 uses the Engine interface (decode / prefill / reset / checkpoint / restore): the other ranks follow, each
+    // keeping the checkpoint of its own slice (the last one taken).
     void follow();
     void shutdown();
     // Starts the per-part profile (and the mesh's sync statistics) on every node, from the next token.
@@ -85,6 +82,8 @@ public:
     Checkpoint checkpoint() const override;
     void restore(const Checkpoint &checkpoint) override;
     size_t kvBytesPerPosition() const override;
+    // How many of its best logits each node sends rank 0 from the next decode on (0: all of them): see Sampler::logitsNeeded().
+    void setLogitCandidates(int n) override { cluster_.topK = n; }
 
     // Where decode spends its time, accumulated over the tokens since resetProfile().
     enum Part { kPle, kPleRead, kMix, kMixProducts, kDelta, kDeltaProducts, kAttention, kRouter, kExperts, kHead, kOther, kSyncBlock, kSyncMoe, kSyncOther, kParts };
@@ -133,15 +132,10 @@ private:
         std::array<int64_t, 2> history{};
     };
 
-    // What this node holds of the model: everything when nodes == 1.
-    struct Dims {
-        size_t nkL = 0, nvL = 0, keyDimL = 0, valueDimL = 0, channelsL = 0;  // DeltaNet heads, widths
-        size_t headsL = 0, headBegin = 0, kvBegin = 0, kvLocal = 0, kvDimL = 0, qDimL = 0; // attention
-        size_t sharedL = 0, sharedBegin = 0;                                  // shared expert width
-        size_t vocabL = 0, vocabBegin = 0;                                    // head rows
-        size_t pleCols = 0, pleHeadBegin = 0, pleHeadEnd = 0;                 // PLE: input columns, table heads
-    };
+    using Dims = Qwen4Slicer::Dims; // what this node holds of the model: everything when nodes == 1
     Qwen4Engine(const ModelFile &model, Options options, Qwen4Config config, bool resident, Qwen4Cluster *cluster);
+    Checkpoint localCheckpoint() const;
+    void restoreLocal(const Checkpoint &checkpoint);
     void load(const ModelFile &model, bool resident);
     std::span<const float> step(int32_t token, bool computeLogits);
     void resetLocal();
@@ -167,6 +161,7 @@ private:
     Dims dm_;
     std::vector<std::unique_ptr<uint8_t, void (*)(void *)>> arena_; // slices copied out of the model file
     std::vector<float> fullLogits_;
+    Checkpoint followerCheckpoint_;
     bool stopped_ = false;
     std::unique_ptr<ResidentWeights> resident_;
     Matrix embed_, head_;

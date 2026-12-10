@@ -35,16 +35,19 @@ static std::vector<std::string> split(const std::string &s, char sep) {
     return out;
 }
 
-static size_t residentMb() {
+// A field of /proc/self/status in MB (VmRSS, VmSwap), 0 where there is none.
+static size_t statusMb(const char *field) {
     std::FILE *f = std::fopen("/proc/self/status", "r");
     if (!f) return 0;
     char line[256];
     size_t kb = 0;
+    const size_t n = std::strlen(field);
     while (std::fgets(line, sizeof line, f))
-        if (std::strncmp(line, "VmRSS:", 6) == 0) kb = std::strtoul(line + 6, nullptr, 10);
+        if (std::strncmp(line, field, n) == 0) kb = std::strtoul(line + n, nullptr, 10);
     std::fclose(f);
     return kb >> 10;
 }
+static size_t residentMb() { return statusMb("VmRSS:"); }
 
 static double percentile(std::vector<double> v, double q) {
     if (v.empty()) return 0;
@@ -144,6 +147,7 @@ int main(int argc, char **argv) {
         if (N > 1 && rank > 0) {
             engine->follow();
             printProfile(*engine, ("rank " + std::to_string(rank)).c_str());
+            std::printf("[rank %d] at the end: RSS %zu MB, swapped out %zu MB\n", rank, residentMb(), statusMb("VmSwap:"));
             return 0;
         }
 
@@ -236,6 +240,7 @@ int main(int argc, char **argv) {
         std::printf("decode %d tokens, %d node%s, %d threads: %.2f tok/s, %.1f ms/token\n", tokens, N, N == 1 ? "" : "s", threads,
             tokens / seconds, 1e3 * seconds / tokens);
         printProfile(*engine, "rank 0");
+        std::printf("[rank 0] at the end: RSS %zu MB, swapped out %zu MB\n", residentMb(), statusMb("VmSwap:"));
         engine->shutdown();
     } catch (const std::exception &e) {
         std::fprintf(stderr, "error: %s\n", e.what());

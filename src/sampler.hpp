@@ -36,6 +36,17 @@ public:
 
     const SamplingParams &params() const { return params_; }
 
+    // How many of the best logits decide a draw: a node of a cluster that sends only its n best (Engine::
+    // setLogitCandidates) gives the same draw as one that sends all. Greedy and top-k (up to 60) need the k best, with a
+    // few to spare for tokens the caller bans (64 in all, exact up to ties in the k-th logit, which this keeps and a
+    // truncated list may not hold); the repetition penalty, a top-p without top-k, and `constrained` (the caller
+    // chooses among tokens it is not told of, a JSON grammar) can lift any token: 0, all of them.
+    int logitsNeeded(bool constrained = false) const {
+        if (constrained || params_.repetitionPenalty != 1.0f) return 0;
+        if (params_.temperature == 0.0f || (params_.topK > 0 && params_.topK <= 60)) return 64;
+        return 0;
+    }
+
     // The next token after `history` (every token so far, for the repetition penalty). `banned` tokens are
     // never chosen.
     int32_t sample(std::span<const float> logits, std::span<const int32_t> history, std::span<const int32_t> banned = {});

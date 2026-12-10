@@ -22,7 +22,19 @@
 // Turns after it (an agent loop's calls and results) keep it as "<think>{thinking}</think>{content}".
 // Consecutive tool results with the same tool_call_id share one <tool_response>, one part per line.
 // Not supported (they throw): images and video, tool_reference parts and additional_tools (tool search).
+//
+// ChatFormat::Qwen4 is Qwen4's own template (tokenizer-compat/chat_template.jinja), checked the same way against
+// tests/data/qwen4-chat.json (tools/gen-qwen4-chat-fixtures.py): no BOS; a first system turn that always says
+// "Reasoning effort is set to high." (low / xhigh / off follow enable_thinking and reasoning_effort) and lists the
+// tools; every assistant turn is "<|im_start|>assistant\n<think>{reasoning}</think>{content}{tool calls}<|im_end|>\n"
+// (the reasoning comes from the first of thinking, reasoning, reasoning_content, kept on every turn unless preserveThinking is off);
+// tool results are "<|im_start|>tool\n{content}\n<|im_end|>\n", sorted into the order of the calls they answer;
+// the generation prompt is "<|im_start|>assistant\n<think>", or "<think></think>" with thinking off. Parameters of
+// a tool call written as one tool_call after another with nothing between. Where HF raises on tool calls whose
+// arguments are JSON text, this parses it (OpenAI clients send that).
 namespace pi {
+
+enum class ChatFormat { Lfm3, Qwen4 };
 
 struct ToolCall {
     std::string id;        // OpenAI's call id; not rendered
@@ -45,9 +57,17 @@ struct ChatMessage {
     std::vector<ToolCall> toolCalls; // assistant
     std::string toolCallId;          // tool
     std::vector<std::string> toolParts; // tool: the content's parts, for results merged into one response
+    // Qwen4: the message as the API gave it, which that template reads more closely than the fields above: the content
+    // as sent (nullopt: `content` above, a string), and the reasoning from thinking, reasoning or reasoning_content (the first present).
+    std::optional<json::Value> contentJson;
+    bool fromJson = false;
+    std::optional<std::string> reasoning; // fromJson: the trimmed reasoning text, nullopt when the message has none
 };
 
 struct ChatOptions {
+    ChatFormat format = ChatFormat::Lfm3;
+    // Qwen4's reasoning_effort: "", xhigh, high, low or off; thinking off means "off".
+    std::string reasoningEffort;
     bool addGenerationPrompt = true;
     bool enableThinking = true;
     bool preserveThinking = false; // keep the thinking of every assistant turn
@@ -55,6 +75,14 @@ struct ChatOptions {
 };
 
 std::string renderChat(const std::vector<ChatMessage> &messages, const ChatOptions &options = {});
+
+// The options of Qwen4's template with its defaults: preserve_thinking on.
+inline ChatOptions qwen4ChatOptions() {
+    ChatOptions o;
+    o.format = ChatFormat::Qwen4;
+    o.preserveThinking = true;
+    return o;
+}
 
 // OpenAI / HF style messages: [{"role", "content": string | [{"type": "text", "text"}] | null,
 // "reasoning_content" | "reasoning" | "thinking", "tool_calls": [{"id", "function": {"name", "arguments"}}],
@@ -96,7 +124,7 @@ private:
     void call(std::vector<Event> &events, std::string_view text);
 };
 
-// Whether `chatTemplate` is the chat_template.jinja this code implements (byte for byte).
+// Whether `chatTemplate` is a chat_template.jinja this code implements (byte for byte): LFM3's or Qwen4's.
 bool isKnownChatTemplate(std::string_view chatTemplate);
 
 } // namespace pi

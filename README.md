@@ -127,6 +127,24 @@ writes them, and the reply's calls come back as `tool_calls` (one complete call 
 `response_format` `json_object` or `json_schema` is enforced while sampling (`src/json_grammar.hpp` lists the
 schema keywords it checks), so the answer always parses; with `tools` it is only asked for in words.
 
+## Qwen4-35B-A3B on four Pis
+
+```sh
+# once, on a machine with the bf16 checkpoint: one model file with every expert, then each node's own file
+./build/pim-convert path/to/qwen4-35b-a3b models/qwen4-mixA.pim --dtype q4 --layers 0,1,..,39 --experts-plan plans/mix-both-searched.plan
+./build/pim-convert path/to/qwen4-35b-a3b ngram/qwen4-q4 --ngram --dtype q4        # the n-gram table, a file per node
+./build/pim-slice models/qwen4-mixA.pim models/q4mixA                              # models/q4mixA-node0..3.pim (3.8 GB each)
+# on each node (same command line, only --rank differs; %d is the rank); rank 0 chats or serves, the others follow
+PEERS=192.168.2.11:9900,192.168.2.12:9900,192.168.2.13:9900,192.168.2.14:9900
+./build/pim-serve models/q4mixA-node%d.pim --ngram ~/qwen4/qwen4-q4 --peers $PEERS --rank 0 --host 0.0.0.0
+./build/pim-chat  models/q4mixA-node%d.pim --ngram ~/qwen4/qwen4-q4 --peers $PEERS --rank 0
+./build/pim-qwen4-cluster models/q4mixA-node%d.pim --ngram ~/qwen4/qwen4-q4 --peers $PEERS --rank 0 --tokens 256   # speed
+```
+
+`pim-chat` and `pim-serve` take Qwen4's own chat format (`src/chat.hpp`, `ChatFormat::Qwen4`, checked against HF
+`apply_chat_template` in `tests/data/qwen4-chat.json`; regenerate with `tools/gen-qwen4-chat-fixtures.py`). Details and
+numbers: [docs/PLAN.md](docs/PLAN.md) step 9.5.
+
 ## Machine limits
 
 ```sh

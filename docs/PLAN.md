@@ -963,31 +963,130 @@ Mac reference waits for the full model on the Pis.
     others. That is why the 40-layer estimate in 7.2 uses 0.43 ms a sync. The experts' sync costs 2.7 ms against 1.9 for
     the DeltaNet's, for the same 8 KB.
 - ✅ **Things that went wrong, plainly.**
-  - **pi1 dropped out of the cluster three times.** Twice it rebooted by itself (uptime of one minute afterwards, nothing in
-    its journal, the SSH session simply gone): during a `--topk 0` 256-token run (rank 0 gathering 750 KB a token), and once
-    again about six minutes after it came back. The third time it stopped answering ping and SSH at ~23:22 and had not
-    come back 10 minutes later: this report's last 4-node run was before that, and nothing further could be measured on four
-    nodes. No throttling flag was ever set on it (a reboot clears them, so that says little). Its supply is not fixed. After a
-    reboot its Kubernetes control plane (kube-apiserver, etcd) started again by itself; the one 4-node run measured
-    while that was starting took 95 ms a token with rank 0's own matvecs 10x slow, and is not counted. I did not stop those
-    services. pi2, pi3 and pi4 never rebooted and never throttled (0x0 throughout, 12 h up).
+  - **pi1 dropped out of the cluster three times; its power supply was the cause.** Twice it rebooted by itself (uptime of one
+    minute afterwards, nothing in its journal, the SSH session simply gone): during a `--topk 0` 256-token run (rank 0
+    gathering 750 KB a token), and once again about six minutes after it came back. The third time it stopped answering ping and
+    SSH at ~23:22 and had not come back 10 minutes later. No throttling flag was ever set on it (a reboot clears them, so that
+    says little). **Fixed on 2026-12-09 by replacing its power supply.** On the old supply it reproduced within 2 s under 4-thread
+    compute plus O_DIRECT SD reads; on the new one it passes the same 140 s test and a 4-Pi 256-token run at 42.4 tok/s. The
+    third "drop-out" at ~23:22 was that deliberate stress test, not a new failure. After a reboot its Kubernetes control plane
+    (kube-apiserver, etcd) started again by itself; the one 4-node run measured while that was starting took 95 ms a token with
+    rank 0's own matvecs 10x slow, and is not counted. Those services were left alone. pi2, pi3 and pi4 never rebooted and never
+    throttled (0x0 throughout, 12 h up).
   - **200 ms stalls with spinning sockets**, in the runs before pi1's first reboot: 2-3 tokens of every 256 had rank 0
     wait 204-208 ms in the logits gather (nothing in `TCPTimeouts`: not a retransmission timeout), 2.6 ms a token on
     average, so those runs were 25.5 ms, not 23.4. Blocking sockets had none in 5 runs. Cause not found; pi1's TCP counters from before
-    this work (953 timeouts and 248 SYN retransmits since boot, against 0-1 on the others) say its link or driver was not
-    healthy. The default is blocking. Spinning also had all-reduce hiccups of 10-25 ms that blocking did not.
+    this work (953 timeouts and 248 SYN retransmits since boot, against 0-1 on the others) may have come from the same failing supply (not checked). The default is blocking. Spinning also had all-reduce hiccups of 10-25 ms that blocking did not.
   - The Mac lost its route to the 192.168.2.x network for a few minutes (SSH timeouts to pi1, pi2 and pi3 at once, pi4 answering
     pings in 30-40 ms): a hang of the tools run over SSH, nothing on pi2..pi4 rebooted.
-- Not done: the full 40-layer model on the Pis (it needs 3 GB of experts, the 2.9 GB table file and ~1 GB of the rest on each
-  node: `pim-convert` of the full model with the plan, 4 copies); the 3-node variant (16 key heads and 32 value heads do not
-  divide by 3); splitting the mixers (7.2 says no gain); checkpoints and chat in cluster mode; sampling with more than 64
-  candidates per node without `topK 0`; fp16 partial sums; a faster sync (the wait for the slowest node is half of it).
+- Not done (the full model: see 9.5): the 3-node variant (16 key heads and 32 value heads do not
+  divide by 3); splitting the mixers (7.2 says no gain); fp16 partial sums; a faster sync (the wait for the slowest node is half of it).
 
-**9.5 Speed, then serving.** The bench against the ~30–40 ms per-node floor, then the chat format and
-`pim-serve`.
+**9.5 The full model on four Pis, then chat and serving.** Written 2026-12-10. pi1 first stopped answering during the
+load of its 3.5 GB while its Kubernetes control plane was running (4 GB machine, -20 MiB short); with Kubernetes stopped on
+every Pi the 4-Pi runs below were measured. Rows marked *mixed* ran rank 0 on the Mac (192.168.2.1) with ranks 1-3 on pi2-pi4,
+before pi1 was back.
+- ✅ **Four Pis, measured** (ranks 0-3 on pi1-pi4, node files, Kubernetes stopped on all four):
+  - **Correctness**: `--compare` on the same 270 positions: max diff 5.62, mean KL 0.0447, max KL 0.851, greedy agrees at
+    **245 / 270**, the same as the 4 Mac processes (0.0443, 245 / 270).
+  - **Speed**: 256 tokens greedy, **102.6 ms/token, 9.74 tok/s** (load 39 s a node). Rank 0's parts: stream mixers 20.0 + 5.5,
+    DeltaNet 13.5 + 3.4, experts 12.3, head 5.8, attention 3.7, router + shared 2.6, the rest 1.1: ~68 ms of compute; syncs
+    34.3 ms (81 all-reduces at 418 us mean, p50 348, p99 1019; a handful of 10-20 ms outliers). Against the ~35-40 ms floor,
+    compute is ~1.8x it and syncs are a third of the token.
+  - **Chat** (`pim-serve` on pi1, streaming, thinking off, temperature 0.7): 9.0-9.3 tok/s while streaming, first token after
+    2.3-3.3 s on 30-140-token prompts with the earlier turns reused. Recorded: `demo/qwen4-4pi-chat.mp4` (`vhs demo/chat.tape`).
+  - **Memory**: RSS 3.38-3.47 GB a rank. Swap on the Pis is **zram** (compressed RAM): with Kubernetes running alongside
+    (kubelet, containerd and its pods, ~150-200 MB on a worker, ~600 MB on pi1's control plane) the weights are pushed into
+    zram and decode falls to ~6 tok/s. Kubernetes has to be stopped (not disabled: every reboot starts it again).
+  - **Resets**: on 2026-12-10 at ~09:16 all four Pis rebooted at the same moment (a power event for the whole cluster, not
+    pi1). pi4 shows the sticky under-voltage flag (0x50000) after full-load runs; pi1 on its new supply did not set it.
+- ✅ **Per-node model files.** `pim-convert <checkpoint> models/qwen4-mixA.pim --dtype q4 --layers 0,..,39 --experts-plan
+  plans/mix-both-searched.plan` (13.6 GB, 6 min on the Mac) makes the whole model once (`--layers` with all 40 only drops the n-gram
+  table, the MTP head and the vision encoder). `pim-slice <that> <prefix>` (`tools/pim-slice.cpp`) writes
+  `<prefix>-node0..3.pim`, 3.800 GB each (40 s for the four): that node's slices of the split tensors, the replicated tensors and its
+  own 2560 experts (3.000 GB), under the same names, plus an embedded `pim-node.json` {rank, nodes}. `src/qwen4_slice.*` is the one
+  table of what a node holds (`Qwen4Slicer`), used by the converter and by the engine, which now loads a node file as it is,
+  read O_DIRECT into memory like the one-node path, or still cuts the whole model's slices out of a mapped file. Tests: slices
+  partition every split tensor over 1, 2 and 4 nodes; a q4/q8 matrix cut by rows and columns dequantizes to the same
+  block; low-bit matrices cut by rows only. **Checked (Mac, loopback, t6 model): logits of the node files are bit-identical
+  (`cmp`) to the cut-in-process cluster.**
+- **Memory per node** (*measured*, Mac RSS of a rank, and on the Pis): weights 3.514 GB (3351 MiB) resident, RSS 3349-3388 MiB on
+  pi2-pi4 after loading (rank 0 on the Mac 3461). Available before: pi1 3361 MiB, pi2 3578, pi3 3690, pi4 3705. So it fits
+  on pi2-pi4 with 150-300 MiB to spare, and on pi1 only by swapping out idle control-plane pages (marginal: -20 MiB); pi2-pi4 swapped
+  1-32 MiB during the runs. pi1 is the weakest fit and the node that went down.
+- **Correctness** (full model, 270 positions: a 230-token prompt and 40 greedy tokens; reference = the one-node engine on the Mac
+  with the same node-free file; mean KL / max KL / greedy agreement, as 9.4):
+
+  | candidate | max diff | mean KL | max KL | argmax agrees |
+  |---|---|---|---|---|
+  | 4 processes on the Mac (loopback), node files | 5.74 | 0.0443 | 1.54 | 245 / 270 |
+  | *mixed*: Mac rank 0 + pi2, pi3, pi4 | 5.38 | 0.0459 | 1.65 | 246 / 270 |
+  | **the one-node engine itself**, embedding scaled by 1e-6 | 5.63 | 0.0485 | 1.17 | 249 / 270 |
+  | the same, 1e-5 | 5.47 | 0.0465 | 0.64 | 237 / 270 |
+
+  Same finding as 9.4, with 40 layers: the cluster is inside the amplification noise of a part-per-million nudge to the
+  one-node engine (routing flips, int8 activations), so this shows nothing is off by more than that, not that no slice is
+  off by a little. The 4-Pi `--compare` is not done.
+- **Quality of the 2-bit mix against bf16** (`pim-quality`, bf16 checkpoint + bf16 table as the reference, the engine on the
+  converted file (q4 matrices, mix A experts, q4 table, int8 activations: exactly what the Pis run) as candidate, the three
+  held-out texts of 9.2b regenerated from `tools/route-corpus.py` at 842cff2, same token counts; *measured, Mac*):
+
+  | text | tokens | mean KL | max KL | top-1 | ppl (bf16 ppl) | 9.2b: mix A experts only, KL / top-1 |
+  |---|---|---|---|---|---|---|
+  | prose | 436 | 0.227 | 2.76 | 74.5% | 11.67 (10.55) | 0.136 / 82.8% |
+  | code | 404 | 0.181 | 5.03 | 88.9% | 2.73 (2.46) | 0.092 / 93.6% |
+  | chat mix | 289 | 1.538 | 18.5 | 65.7% | 189.0 (456.0) | 1.138 / 68.5% |
+  | **all 1129** | | **0.546** | | **77.4%** | | 0.377 / 83.0% |
+
+  The deployed stack (everything quantized and the int8 activations) costs 0.546 against the experts' 0.377 alone: the q4
+  matrices, q4 table and int8 activations add 0.17. By the plan's reference points (Unsloth IQ2_XS: 0.16, 85%) this is
+  worse, on texts that include an odd fixture chat that dominates the mean; prose and code are 0.18-0.23. Not
+  improved here; the levers are in 9.2's list (importance-weighted scales, q8 for the sensitive matrices).
+- **Speed** (*mixed*, 256 tokens greedy, 4 threads, `drop_caches` first, pi2-pi4 `throttled` 0x0 before): **117.4 ms/token, 8.5 tok/s**
+  (a first run, with the Mac busy with the quality job: 149 ms). The Pis' parts, per token (identical on the three within 0.5 ms):
+  stream mixers 21.5 + 6.6 (replicated: 81 mixers a token), DeltaNet 14.3 + 3.6, attention 3.9, router + shared 2.7, experts
+  11.6-12.1, head 5.8, the rest 1: **about 71 ms of compute**; syncs 46 ms (81 all-reduces a token at 563 us mean, p50 510, p99
+  1130, against 427 us on four Pis in 9.4; the gather 0.03 ms on them, 5.6 ms on rank 0 for 64 candidates a node). Rank 0, on
+  the Mac, computes in 8 ms and waits 100 ms. Against the floor: the weights a Pi reads a token are ~0.45 GB
+  (3 GB of experts but only 3-4 of 8 chosen ones, mixers 0.2 GB, DeltaNet, head 72 MB): 35-40 ms at 12 GB/s. Measured compute is 71 ms,
+  twice that. The replicated mixers are the largest single part (28 ms, 24%: they read 5 MB a layer on every node
+  and nothing shrinks them), then the DeltaNet and experts. 9.4's estimate of ~110 ms (~9 tok/s) is about right (117 ms
+  here, with the Mac in the ring); a 4-Pi figure is not measured. pi4 set the under-voltage/throttled flag (0x50000; dmesg:
+  "Undervoltage detected" once) under this load: its supply sags at full memory-bandwidth load with 3.4 GB resident.
+  Splitting the mixers (said no gain in 7.2 with 12 of them) now looks worth redoing: 28 ms of 117.
+- ✅ **Chat format.** `ChatFormat::Qwen4` in `src/chat.cpp`, from `tokenizer-compat/chat_template.jinja`: always-present
+  "Reasoning effort" system turn (enable_thinking / reasoning_effort), tools block, thinking tags on every assistant turn,
+  tool results sorted into call order, generation prompt with `<think>` (or `<think></think>` with thinking off).
+  `tests/data/qwen4-chat.json` (`tools/gen-qwen4-chat-fixtures.py`, HF 5.26.0): **259 conversations render to identical text and
+  identical token ids** (`apply_chat_template(tokenize=True)` against our tokenizer on the rendered text); the 7 HF refuses we refuse.
+  Deviation: tool-call arguments given as JSON text are parsed (HF raises). Reply parsing is LFM3's (same
+  `<tool_call>` syntax); Qwen4's response template is stricter in detail (`<think>` then `</think>` without whitespace
+  skipping) and its parse fixtures are generated but not compared.
+- ✅ **Cluster serving.** `ClusterFlags` (`src/cli.hpp`: `--peers --rank --ngram --placement --spin`, `%d` in the model path = the rank)
+  in `pim-chat` and `pim-serve`: rank 0 chats or serves, ranks 1-3 `follow()` and exit when it does. Checkpoints in a
+  cluster: each node keeps its own slice's state (`kCheckpoint`/`kRestore` commands); a follow-up turn that reuses the engine's
+  work gives the same greedy reply as a cold prefill (checked, t6, 4 local processes). **Sampling is exact**: rank 0 sees only the
+  64 best logits a node sends (-inf elsewhere) when `Sampler::logitsNeeded()` says that decides the draw (greedy, top-k up to 60,
+  as in Qwen4's generation_config: top_k 20, top_p 0.95); otherwise (repetition penalty, top-p without top-k, JSON grammar)
+  every logit is gathered (+~5 ms a token). Unit test: draws from truncated logits equal draws from all, 600 cases; one caveat:
+  a tie at exactly the k-th logit may differ.
+- **A chat** (*mixed*: Mac rank 0 + pi2-pi4, full model, `pim-serve`, thinking off then on; the model's own words):
+  ```
+  USER: Hi! Who are you, in one sentence?
+  ASSISTANT: I'm Qwen, a large language model developed by Alibaba Group, designed to help with reasoning, analysis, and conversation. How can I assist you today?   [32 generated, 33-token prompt]
+  USER: What is the capital of Italy, and what is 17 times 23?
+  ASSISTANT: The capital of Italy is Rome, and 17 times 23 equals 391.   [95-token prompt, 65 reused, 8.4 tok/s]
+  USER: Now write a haiku about Raspberry Pi.
+  ASSISTANT: Small board, vast potential / Hands solder code into being / A world wakes in silicon   [137 prompt, 116 reused]
+  USER (thinking on): Is 91 prime? Answer briefly.
+  THINKING: 91 = 7 × 13, so it's not prime.   ANSWER: No. 91 = 7 × 13, so it's composite.
+  ```
+- **Not done:** deleting the 6-layer model and the redundant files on the Pis
+  (pi2's node0 and pi3's node3 n-gram copies were deleted; the 6-layer `.pim` is still on every Pi, as the full model has not
+  run on four Pis when this was written; it can go now); tool-call fixtures for reply parsing; streaming checked only on t6.
 
 Exit: Qwen4-35B-A3B on four Pis with HF-identical tokenization and chat format, the 2-bit quality measured
-against bf16, and decode speed measured against its floor.
+against bf16, and decode speed measured against its floor. (Done: 9.74 tok/s on four Pis against a ~35-40 ms floor; quality 0.546 mean KL, 77.4% top-1 against bf16.)
 
 ## Open questions
 
