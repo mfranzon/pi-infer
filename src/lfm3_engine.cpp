@@ -38,7 +38,8 @@ Lfm3Engine::Lfm3Engine(const ModelFile &model, Options options, Lfm3Config confi
     const Lfm3Config &c = config_;
     const size_t d = c.hiddenSize, ff = c.intermediateSize, hd = c.headDim;
     const size_t qDim = size_t(c.numHeads) * hd, kvDim = size_t(c.numKvHeads) * hd;
-    require(d % 32 == 0 && ff % 32 == 0 && qDim % 32 == 0 && hd % 8 == 0, "unsupported dimensions");
+    require(d % 32 == 0 && ff % 32 == 0 && qDim % 32 == 0 && hd % 16 == 0 &&
+        c.numHeads / c.numKvHeads <= 64, "unsupported dimensions");
 
     embed_ = quantizedMatrix(model, "model.embed_tokens.weight", c.vocabSize, d);
     finalNorm_ = loadVector(model, "model.embedding_norm.weight", d);
@@ -86,7 +87,7 @@ Lfm3Engine::Lfm3Engine(const ModelFile &model, Options options, Lfm3Config confi
     x_.resize(b * d), h_.resize(b * d), out_.resize(b * d), bcx_.resize(b * 3 * d), y_.resize(b * d);
     gate_.resize(b * ff), up_.resize(b * ff);
     q_.resize(b * qDim), k_.resize(b * kvDim), v_.resize(b * kvDim), attended_.resize(b * qDim);
-    scores_.resize(size_t(c.numHeads) * options_.maxContext);
+    scores_.resize(size_t(c.numKvHeads) * 4 * options_.maxContext);
     fullCos_.resize(b * hd / 2), fullSin_.resize(b * hd / 2), slidingCos_.resize(b * hd / 2), slidingSin_.resize(b * hd / 2);
     reset();
 }
@@ -184,26 +185,31 @@ void Lfm3Engine::attention(Layer &l, size_t n) {
     }
 
     const float scale = 1.0f / std::sqrt(float(hd));
+    // a KV head and the query heads that share it, per task: its keys and values are read once for all of them
     pool_.parallelFor(
-        c.numHeads, 1,
+        c.numKvHeads, 1,
         [&](size_t begin, size_t end) {
-            for (size_t head = begin; head < end; head++) {
-                const size_t kvHead = head / group;
-                float *scores = scores_.data() + head * options_.maxContext;
+            for (size_t kvHead = begin; kvHead < end; kvHead++) {
+                float *scores = scores_.data() + kvHead * 4 * options_.maxContext;
+                float totals[64];
                 for (size_t t = 0; t < n; t++) {
                     const size_t pos = size_t(position_) + t;
                     const float *hIn = h_.data() + t * d;
-                    const float gate = sigmoid(dot(l.gateProj.data() + head * d, hIn, d));
-                    float *qh = q_.data() + t * qDim + head * hd;
-                    rmsnorm(qh, l.qNorm.data(), hd, c.normEps);
-                    rope(qh, cos + t * half, sin + t * half, hd);
+                    float *q = q_.data() + t * qDim + kvHead * group * hd;
+                    for (size_t g = 0; g < group; g++) {
+                        rmsnorm(q + g * hd, l.qNorm.data(), hd, c.normEps);
+                        rope(q + g * hd, cos + t * half, sin + t * half, hd);
+                    }
                     // positions first..pos; position p is in slot p % slots
                     const size_t first = sliding && pos + 1 > size_t(c.slidingWindow) ? pos + 1 - c.slidingWindow : 0;
-                    float *out = attended_.data() + t * qDim + head * hd;
-                    const float total = attendF16(qh, l.keys.get() + kvHead * hd, l.values.get() + kvHead * hd, first,
-                        pos + 1 - first, size_t(l.slots), kvDim, hd, scale, scores, out);
-                    const float g = gate / total;
-                    for (size_t j = 0; j < hd; j++) out[j] *= g;
+                    float *out = attended_.data() + t * qDim + kvHead * group * hd;
+                    attendF16(q, group, l.keys.get() + kvHead * hd, l.values.get() + kvHead * hd, first,
+                        pos + 1 - first, size_t(l.slots), kvDim, hd, scale, scores, out, totals);
+                    for (size_t g = 0; g < group; g++) {
+                        const size_t head = kvHead * group + g;
+                        const float gate = sigmoid(dot(l.gateProj.data() + head * d, hIn, d)) / totals[g];
+                        for (size_t j = 0; j < hd; j++) out[g * hd + j] *= gate;
+                    }
                 }
             }
         },

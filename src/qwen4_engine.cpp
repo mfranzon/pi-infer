@@ -570,8 +570,10 @@ void Qwen4Engine::attention(Attention &l, const float *x, float *out) {
                 const size_t offset = ((dm_.headBegin + h) / group - dm_.kvBegin) * hd;
                 const float *qh = qg_.data() + h * 2 * hd;
                 float *o = attended_.data() + h * hd;
-                const float total = attendF16(qh, l.keys.get() + offset, l.values.get() + offset, 0, pos + 1, slots, kvDim, hd,
-                    scale, scores_.data() + h * slots, o);
+                // one head at a time: a head's query is followed by its gate, so the group is not contiguous
+                float total;
+                attendF16(qh, 1, l.keys.get() + offset, l.values.get() + offset, 0, pos + 1, slots, kvDim, hd, scale,
+                    scores_.data() + h * slots, o, &total);
                 const float inv = 1.0f / total;
                 for (size_t j = 0; j < hd; j++) o[j] *= inv * gates_[h * hd + j];
             }

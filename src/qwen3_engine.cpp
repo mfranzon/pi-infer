@@ -29,7 +29,8 @@ Qwen3Engine::Qwen3Engine(const ModelFile &model, Options options, Qwen3Config co
     const Qwen3Config &c = config_;
     const size_t d = c.hiddenSize, ff = c.intermediateSize, hd = c.headDim;
     const size_t qDim = size_t(c.numHeads) * hd, kvDim = size_t(c.numKvHeads) * hd;
-    require(d % 32 == 0 && ff % 32 == 0 && qDim % 32 == 0 && hd % 8 == 0, "unsupported dimensions");
+    require(d % 32 == 0 && ff % 32 == 0 && qDim % 32 == 0 && hd % 16 == 0 &&
+        c.numHeads / c.numKvHeads <= 64, "unsupported dimensions");
 
     embed_ = quantizedMatrix(model, "model.embed_tokens.weight", c.vocabSize, d);
     finalNorm_ = loadVector(model, "model.norm.weight", d);
@@ -60,7 +61,7 @@ Qwen3Engine::Qwen3Engine(const ModelFile &model, Options options, Qwen3Config co
     x_.resize(b * d), h_.resize(b * d), out_.resize(b * d);
     gate_.resize(b * ff), up_.resize(b * ff);
     q_.resize(b * qDim), k_.resize(b * kvDim), v_.resize(b * kvDim), attended_.resize(b * qDim);
-    scores_.resize(size_t(c.numHeads) * slots);
+    scores_.resize(size_t(c.numKvHeads) * 4 * slots);
     cos_.resize(b * hd / 2), sin_.resize(b * hd / 2);
 }
 
@@ -98,21 +99,26 @@ void Qwen3Engine::attention(Layer &l, size_t n) {
 
     const float scale = 1.0f / std::sqrt(float(hd));
     const size_t slots = size_t(options_.maxContext);
+    // a KV head and the query heads that share it, per task: its keys and values are read once for all of them
     pool_.parallelFor(
-        c.numHeads, 1,
+        c.numKvHeads, 1,
         [&](size_t begin, size_t end) {
-            for (size_t head = begin; head < end; head++) {
-                const size_t kvHead = head / group;
-                float *scores = scores_.data() + head * slots;
+            for (size_t kvHead = begin; kvHead < end; kvHead++) {
+                float *scores = scores_.data() + kvHead * 4 * slots;
+                float totals[64];
                 for (size_t t = 0; t < n; t++) {
-                    float *qh = q_.data() + t * qDim + head * hd;
-                    rmsnorm(qh, l.qNorm.data(), hd, c.normEps);
-                    rope(qh, cos_.data() + t * half, sin_.data() + t * half, hd);
-                    float *out = attended_.data() + t * qDim + head * hd;
-                    const float total = attendF16(qh, l.keys.get() + kvHead * hd, l.values.get() + kvHead * hd, 0,
-                        size_t(position_) + t + 1, slots, kvDim, hd, scale, scores, out);
-                    const float inv = 1.0f / total;
-                    for (size_t j = 0; j < hd; j++) out[j] *= inv;
+                    float *q = q_.data() + t * qDim + kvHead * group * hd;
+                    for (size_t g = 0; g < group; g++) {
+                        rmsnorm(q + g * hd, l.qNorm.data(), hd, c.normEps);
+                        rope(q + g * hd, cos_.data() + t * half, sin_.data() + t * half, hd);
+                    }
+                    float *out = attended_.data() + t * qDim + kvHead * group * hd;
+                    attendF16(q, group, l.keys.get() + kvHead * hd, l.values.get() + kvHead * hd, 0,
+                        size_t(position_) + t + 1, slots, kvDim, hd, scale, scores, out, totals);
+                    for (size_t g = 0; g < group; g++) {
+                        const float inv = 1.0f / totals[g];
+                        for (size_t j = 0; j < hd; j++) out[g * hd + j] *= inv;
+                    }
                 }
             }
         },

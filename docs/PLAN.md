@@ -466,6 +466,40 @@ Checks:
 prefill ~30 tok/s. pi2 has 4.4 GB of disk free and 3.2 GB of RAM available: the q4 file and dllama's q40
 (~2.3 GB each) do not fit side by side, so one at a time or on another Pi. Quality table for q4 (and q4 with q8 head) against bf16, as in 5.1, on the Mac.
 
+In progress. dllama's q40 file was already on pi2 (3.8 GB: its embedding is not q40), next to the 2.27 GB q4.
+`tools/bench.sh pi2 models/qwen3-4b-q4.pim`, warm runs (the first run after a copy or a model switch pages the
+file in from the SD card: prefill 22 tok/s):
+
+| pi2, Qwen3-4B | Prompt (Evaluation) tok/s | Generation (Prediction) tok/s |
+|---|---|---|
+| dllama, q40, 4 threads | 4.50 | 3.44 |
+| pi-infer, q4, 8.3's attention | 29.7 | 4.26 |
+| **pi-infer, q4, grouped attention** | **34.7** | **4.72** |
+
+- Decode was 195 ms per token at a short context and grew ~80 µs per position: attention, compute-bound (the
+  cache's 144 KB per position read at 1.8 GB/s). Each query head walked its KV head's cache alone, 4 times
+  per cache row with Qwen3's 32:8 heads, and the dot product was one dependent FMA chain.
+- `ops::attendF16` now takes the query heads that share a KV head: each key and value is loaded and widened
+  once for all of them, the scores use 8 independent FMA chains, the weighted sum keeps 16 dimensions of every
+  head in registers across all positions. Tasks are KV heads. ~36 µs per position now. Qwen4's heads are
+  interleaved with their gates, so it calls it a head at a time (as before).
+- 211 ms per token at the bench's positions 330-600 against a floor of ~189 ms (2.27 GB of weights plus ~68 MB
+  of cache at 12.4 GB/s): 11% over. A 4th thread for attention alone (8 KV heads in 2 each) gained 1%: not kept.
+- LFM3 (16:4 heads), back to back on pi2: decode 11.36 tok/s against 11.11 before; quality on pi4 identical
+  (text 0.00078 / 0.00081, chat 0.00240 / 0.00254). `tests/test_engine_ops.cpp`: the kernel against a scalar
+  softmax for 1-7 heads, wrapping slots.
+- Weights against bf16 (Mac, text half of the table; the chat half was not finished):
+
+  | Format | GB | text KL | text top-1 | text ppl |
+  |---|---|---|---|---|
+  | bf16 | 8.06 | 0 | 100% | 20.75 |
+  | q8 | 4.29 | 0.0006 | 99.4% | 20.75 |
+  | q4, q8 head | 2.47 | 0.080 | 84.0% | 20.72 |
+  | **q4** | 2.27 | 0.094 | 82.5% | 20.98 |
+  | q4, q4_0 scales (= q40) | 2.27 | 0.112 | 82.5% | 21.35 |
+
+To do: the chat half of the table, Qwen3's `engine:` / `prefill:` quality with the grouped kernel.
+
 **8.5 Chat format.** Qwen3's `chat_template.jinja` written out by hand as LFM3's was: ChatML, the
 generation prompt `<|im_start|>assistant\n` (thinking off appends `<think>\n\n</think>\n\n`), earlier turns'
 reasoning dropped relative to the last real user query (tool responses travel as user turns and do not
