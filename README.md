@@ -167,3 +167,7 @@ Next steps and what they are measured against: [docs/PLAN.md](docs/PLAN.md).
    (dllama q40: 11.0 / 9.6)
 6. Sampling, CLI chat, HTTP API
 7. Multiple Pis, designed from measurements of the 1 GbE links
+
+## License
+
+MIT, see [LICENSE](LICENSE).
