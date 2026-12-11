@@ -4,6 +4,12 @@ An LLM inference engine written from scratch for a cluster of four Raspberry Pi 
 C++20, no dependencies. Only AArch64 (Pi 5's Cortex-A76; the Mac is used for development) and no compatibility
 with any other engine or file format.
 
+
+
+https://github.com/user-attachments/assets/27784d46-a5d8-46f2-a12e-3e95e7ac2f19
+
+
+
 First model: LiquidAI LFM3-1.7B. `../pi-engine` (the distributed-llama fork) is the reference its logits are
 checked against.
 
